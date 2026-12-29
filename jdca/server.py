@@ -214,7 +214,7 @@ class Server:
         import numpy as np
         from .gauss import gaussdca, indep_gaussdca
         from .ridge import ridge_dca
-        from .span import span_dca
+        from .span import SpanDCA, span_dca
         methods = {'gaussdca': gaussdca, 'indep_gaussdca': indep_gaussdca, 'ridge_dca': ridge_dca, 'span_dca': span_dca}
         try:
             if not _same_user(conn):
@@ -233,7 +233,8 @@ class Server:
                             out = methods[method](Z, device='gpu', **kw)
                         self.stats['maps'] += 1
                         self.stats['seconds'] += time.perf_counter() - t
-                        _send(conn, ('ok', tuple(out)))
+                        payload = tuple(out) + (out.pair_meff,) if isinstance(out, SpanDCA) else tuple(out)
+                        _send(conn, ('ok', payload))
                     elif msg[0] == 'status':
                         _send(conn, ('ok', dict(self.stats, pid=os.getpid(), device=str(self.dev), fingerprint=self.fp)))
                     elif msg[0] == 'stop':

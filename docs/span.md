@@ -127,3 +127,80 @@ ColabFold lab chimeras and two multi-domain CASP12 chains:
 On synthetic long chains (L = 2,500–4,000, multi-domain disconnected or single-domain windowed), `indep_gaussdca` runs in 0.12–0.33 s
 warm on the L40 (23–32× vs 8 CPU cores) with peak VRAM 192–393 MB; `span_dca` uses the same connected-component split and windowed
 fallback.
+
+## Multi-chain complexes (`span_dca(..., chains=...)`)
+
+On ColabFold-style hybrid multi-chain MSAs (`[paired; unpaired_A; unpaired_B; ...]`) or paired complex MSAs (`K ≥ 2` chains),
+single-chain DCA suffers from cross-chain mixture-prior conservation leaks (even on shuffled alignments), cross-block APC
+over-subtraction, and unpaired-row dilution of `C_AB`. Passing `chains=(L_1, ..., L_K)` — or reading a ColabFold `.a3m` file with a
+`#L1,L2,...\tC1,C2,...` header (`chains_from_header=True`, default; homomers `#L\t2` stay single-chain) — switches `span_dca` to a
+2-Tier Anderson-MLE decomposition with zero extra hyperparameters:
+
+1. **Tier 1 (intra-chain diagonal blocks `(k, k)`)**: runs exact single-chain `span_dca` on all rows covering chain `k`
+   (paired + unpaired), preserving 100% monomeric depth and accuracy (`K = 1` is bit-exact to `chains=None`).
+2. **Tier 2 (inter-chain off-diagonal blocks `(a, b)`)**: splits chains into connected components of the co-presence graph
+   (edge iff ≥ 2 rows cover both chains `a` and `b`; pairs with < 2 co-present rows receive exact `0.0`, preventing collider fill-in).
+   On each component's paired rows (`≥ 2` chains present):
+   * per-chain span masking (`_span_mask`) and per-chain local coverage weights `q_{m,k}`;
+   * superset-aware `overlap_counts` per unique boolean chain-occupancy pattern (supports arbitrary `K`);
+   * per-pattern residual centering `f^(p)` (eliminates rank-1 clade shift across partial `K ≥ 3` pairing patterns);
+   * **zero mean-mode prior (`R_mean = 0`)**: eliminates cross-chain conservation leaks on independent/shuffled alignments and
+     improves inter-chain AP on both operon and noisy taxonomic MSAs;
+   * **guarded 3-pass Tukey (1977) L1 median-polish rectangular APC** (`jdca.apc_rect` / `jdca.apc_block`) on
+     `log(S_ij / √C_span,ij)`, resistant to sparse interface hubs and guarded against 100%-conserved zero rows/columns and
+     `C_span ≤ 1e-6`;
+   * **no 1D sequence windowing across chains**: paired components solve directly on GPU/CPU Woodbury or Cholesky (falling back to
+     pairwise 2-chain paired solves only if a `K ≥ 3` Direct component exceeds `win_thresh` or GPU memory).
+
+`span_dca` returns `SpanDCA`, a 4-tuple subclass of `IndepDCA` (`scores, meff, theta, col_meff`) carrying `.pair_meff`: `None` for
+single-chain `chains=None`, or a symmetric `(K, K)` float64 matrix whose diagonal holds each chain's median intra-chain `col_meff`
+and off-diagonals hold the median paired co-occupancy depth of interface `(a, b)` (`0.0` when `< 2` co-present rows).
+
+### Helpers for multi-chain consumers
+
+* `jdca.read_chains(path)`: parses ColabFold `#L1,L2,...[\tC1,C2,...]` unique-entity lengths (ignoring copy cardinalities).
+* `jdca.apc_rect(S_ab, C_ab)` and `jdca.apc_block(S, C, chains)`: guarded Tukey L1 rectangular APC and block-aware APC.
+* `jdca.block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_gate=True, clip=None, return_gate=False)`:
+  standardizes intra-chain blocks on `|i − j| ≥ min_sep` and inter-chain blocks on active non-zero entries (`std`-scale), gating
+  each inter-chain block by paired depth (`pair_meff[a, b]`) and extreme-value Bonferroni floor
+  `clip((z_top3 − (√(2 ln N_act) + 2)) / 2, 0, 1)` to zero out deep non-interacting or falsely paired blocks (e.g. Ab–Ag).
+* `jdca.ranking(scores, min_separation=5, chains=None)`: when `chains` is given, applies `min_separation` only intra-chain so
+  inter-chain contacts near chain boundaries are preserved (also wired into `jdca --method span --chains ...`).
+
+> **Note on homologous/paralogous chain pairs**: on paralogous heteromers (e.g. SmD1–SmD2, IgV Light–Heavy), ColabFold `pairgreedy`
+> can occasionally emit overlapping self-hits (the same UniRef sequence aligned to both chains), which produce artificial diagonal
+> inter-chain couplings unless filtered during MSA construction.
+
+### Multi-chain contact benchmarks (110 real interfaces + 58 shuffled controls)
+
+Evaluated across Sergey Ovchinnikov's 2014 *eLife* (32 complexes), 2026 *Cell* `MSA_Pairformer` operon (`msas/`, 30) and noisy
+taxonomic (`unpaired_msas/`, 30) suites, and 18 ColabFold hybrid heteromer interfaces (all-copies biological-unit Cβ–Cβ < 8 Å):
+
+| method | Sergey 2014 (32) | Sergey 2026 operon (30) | Sergey 2026 `unpaired_msas` (30) | ColabFold hybrid (18) | 4-suite mean AP | 58 shuffled P@10 |
+|---|---:|---:|---:|---:|---:|---:|
+| `gaussdca(mode='adaptive')` | 0.0796 | 0.0798 | 0.1090 | 0.0861 | 0.0886 | 3.62% |
+| `humphreys_dca` | 0.0810 | 0.0827 | 0.1142 | 0.0838 | 0.0904 | **0.34%** |
+| `span_dca` single-chain (`0.2.0`) | 0.0787 | 0.0765 | 0.1149 | 0.0921 | 0.0905 | 3.28% |
+| **`span_dca(..., chains=...)` (`pc`, default)** | 0.0747 | 0.0784 | **0.1336** | **0.0943** | **0.0953** | 0.52% |
+| **`span_dca(..., chains=..., score='fn')`** | **0.0796** | **0.0837** | 0.1273 | 0.0909 | **0.0953** | 0.52% |
+
+On `unpaired_msas`, `span_dca(..., chains=...)` improves +17.0% relative AP over Humphreys et al. (22W–0T–8L) and 14W–1T–3L on
+ColabFold hybrid MSAs; on `4HEA` Complex I PPI screening (91 pairs), zMax ROC-AUC reaches 0.793–0.818 vs 0.747 for Humphreys et al.
+
+### Multi-chain GPU speed & CPU / float64 parity
+
+Measured on an NVIDIA L40 GPU (JAX 0.11.2, warm median of 3 runs) against 8 CPU cores (`OMP_NUM_THREADS=8`):
+
+| complex | M (M_pair) | L | chains | CPU (8c) | GPU (warm) | speedup | max \|ΔS\| (GPU vs CPU) | `block_zscore` gates |
+|---|---:|---:|---|---:|---:|---:|---:|---|
+| `1UB4_MazFE` | 11,594 (2,740) | 195 | `(110, 85)` | 1.73 s | **0.133 s** | 12.9× | 2.85e-6 (`ref64: 2.85e-6`) | `[0.55]` |
+| `1FM0_MoaDE` | 21,426 (11,140) | 231 | `(81, 150)` | 6.81 s | **0.437 s** | 15.6× | 1.28e-5 (`ref64: 1.28e-5`) | `[1.00]` |
+| `1EFP_ETF` | 43,545 (27,947) | 559 | `(307, 252)` | 82.84 s | **2.030 s** | 40.8× | 1.66e-5 | `[1.00]` |
+| `2D1P_TusBCD` | 11,700 (4,736) | 354 | `(140, 119, 95)` | 3.98 s | **0.362 s** | 11.0× | 6.17e-6 | `[1.00, 1.00, 1.00]` |
+| `1RHZ_SecYEG` | 7,396 (1,818) | 563 | `(436, 74, 53)` | 4.21 s | **0.262 s** | 16.1× | 2.67e-6 | `[0.00, 0.00, 0.00]` |
+| `1VFB_AbAg` | 22,854 (1,245) | 352 | `(107, 116, 129)` | 2.91 s | **0.161 s** | 18.1× | 8.55e-6 | `[1.00, 0.00, 0.00]` |
+| `1BXR_A_B` | 1,004 (1,004) | 1,452 | `(1073, 379)` | 8.98 s | **0.466 s** | 19.3× | 5.76e-7 | `[1.00]` |
+
+On `1VFB_AbAg` (Light + Heavy + Lysozyme), `block_zscore` passes Light–Heavy (`1.00`) and rejects both falsely paired Ab–Ag blocks
+(`0.00, 0.00`); on `1BXR_A_B` (`L = 1,452 > 1,200`), non-windowed Woodbury preserves inter-chain contacts at `|i − j| > 500` in
+0.47 s warm on the L40. GPU Woodbury vs Direct route parity is `4.69e-6` (`1UB4`) and `5.49e-6` (`2D1P`).

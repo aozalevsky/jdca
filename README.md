@@ -176,12 +176,12 @@ GaussDCA, its adaptive mode, the estimator of Humphreys et al. and `ridge_dca` a
 recall and coverage mean ([docs/comparison.md][metrics]). For partial-coverage, multi-domain, or chimeric alignments — and across
 both the seven benchmark targets and 45 held-out AFDB entries — `span_dca` improves over all four ([docs/span.md][span]).
 
-### Multi-domain and chimera MSAs: `span_dca` and `indep_gaussdca`
+### Multi-domain, chimera, and multi-chain MSAs: `span_dca` and `indep_gaussdca`
 
-Whole-alignment reweighting (where gaps match gaps) and a single global depth fail on partial-coverage, multi-domain, or chimeric
-alignments. Two overlap-aware estimators address this, both returning `IndepDCA(scores, meff, theta, col_meff)` (with per-column
-effective depth `col_meff`), automatic connected-component splitting (`L > 800`), overlapping windows (`L > 1,200`), and GPU OOM
-fallback to the CPU:
+Whole-alignment reweighting (where gaps match gaps) and a single global depth fail on partial-coverage, multi-domain, chimeric, or
+multi-chain hybrid alignments. Two overlap-aware estimators address this, both returning a 4-tuple `(scores, meff, theta, col_meff)`
+(with per-column effective depth `col_meff`), automatic connected-component splitting (`L > 800`), overlapping windows (`L > 1,200`
+intra-chain), and GPU OOM fallback to the CPU:
 
 * **`jdca.span_dca`** (`--method span`, or `jdca.gaussdca(..., mode='span')`) — 21-state span-masked Perron–Frobenius mixture-prior
   ridge DCA with overlap-aware local-coverage weights (`jdca.overlap_weights`), partial-correlation scoring (`score='pc'`, or
@@ -189,6 +189,12 @@ fallback to the CPU:
   `prior='auto'` / `'sqrt20'` (default, c = √20, 20-AA DOF), `prior='ln21'` (c = ln 21, 21-state entropy), or a positive float.
   On the seven AFDB targets it beats Humphreys et al. 7–0 on average precision (0.223 vs 0.179; top-L/5 precision 0.668 vs 0.562),
   and across 52 AFDB targets it reaches 0.162 AP against 0.148 for `ridge_dca` and 0.140 for `humphreys_dca` ([docs/span.md][span]).
+  * **Multi-chain complexes (`chains=(L1, L2, ...)`, or ColabFold `#L1,L2,...\tC1,C2,...` auto-detection via `chains_from_header=True`)**:
+    uses a 2-Tier Anderson-MLE decomposition — exact single-chain `span_dca` on all rows covering each chain for intra-chain blocks,
+    plus a zero-mean-mode paired core with per-pattern centering, superset overlap weights, and guarded 3-pass Tukey L1 median-polish
+    rectangular APC (`jdca.apc_rect` / `jdca.apc_block`) for inter-chain blocks. Returns `SpanDCA` (4-tuple compatible with
+    `IndepDCA`, plus symmetric `(K, K)` `.pair_meff` effective depth matrix). Also exports `jdca.read_chains`, `jdca.block_zscore`
+    (depth- and extreme-value-gated block Z-scores), and `jdca.ranking(..., chains=...)` (applying `min_separation` intra-chain only).
 * **`jdca.indep_gaussdca`** (`jdca.gaussdca(..., mode='indep')`) — 20-amino-acid gap-masked independence-prior GaussDCA with
   `jdca.overlap_weights` and co-occupancy-weighted APC (`jdca.apc_coocc`).
 
@@ -197,7 +203,8 @@ jdca alignment.a3m --mode adaptive                  # adaptive mode
 jdca alignment.a3m --window 100                     # windowed map: pairs up to 100 apart, memory independent of L
 jdca alignment.a3m --method humphreys               # the DCA of Humphreys et al., their settings
 jdca alignment.a3m --method ridge                   # ridge DCA, partial correlations
-jdca alignment.a3m --method span                    # span-masked 21-state ridge DCA (prior='auto' -> sqrt20)
+jdca alignment.a3m --method span                    # span-masked 21-state ridge DCA (auto-detects ColabFold #L1,L2 headers)
+jdca alignment.a3m --method span --chains 110,85    # explicit chain lengths for multi-chain complexes
 jdca alignment.a3m --method span --prior ln21       # same with 21-state entropy prior ln(21)/sqrt(W_i)
 jdca alignment.a3m --mode indep                     # 20-AA gap-masked independence-prior GaussDCA
 ```
@@ -207,8 +214,11 @@ r = jdca.gaussdca('alignment.a3m', mode='adaptive')
 r = jdca.gaussdca('alignment.a3m', window=100)
 r = jdca.humphreys_dca('alignment.a3m')
 r = jdca.ridge_dca('alignment.a3m')
-r = jdca.span_dca('alignment.a3m')                  # IndepDCA(scores, meff, theta, col_meff), prior='auto' (sqrt20)
-r = jdca.span_dca('alignment.a3m', prior='ln21')
+r = jdca.span_dca('alignment.a3m')                  # SpanDCA (4-tuple: scores, meff, theta, col_meff; .pair_meff)
+r = jdca.span_dca('complex.a3m')                    # auto-detects ColabFold #L1,L2,...\tC1,C2,... header
+r = jdca.span_dca(Z, chains=(110, 85))              # explicit 2-Tier multi-chain span_dca; r.pair_meff is (2, 2)
+Z_blk = jdca.block_zscore(r.scores, (110, 85), r.pair_meff)
+i, j, s = jdca.ranking(r.scores, chains=(110, 85))  # min_separation applies intra-chain only
 r = jdca.indep_gaussdca('alignment.a3m')
 ```
 

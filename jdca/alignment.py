@@ -18,15 +18,53 @@ def _records(path):
     seq = None
     with opener(path, 'rb') as f:
         for line in f:
-            line = line.strip()
+            line = line.replace(b'\x00', b'').strip()
             if line.startswith(b'>'):
                 if seq is not None:
                     yield b''.join(seq)
                 seq = []
-            elif line and seq is not None:
+            elif line and seq is not None and not line.startswith(b'#'):
                 seq.append(line)
     if seq is not None:
         yield b''.join(seq)
+
+
+def read_chains(path):
+    """Read a ColabFold multichain header `#L1,L2,...[\\tC1,C2,...]` from the first non-empty line of a FASTA / A3M file.
+
+    Returns a tuple of positive unique-entity chain lengths `(L1, L2, ...)` (ignoring copy cardinalities `C1, C2, ...` after
+    whitespace, matching ColabFold's column layout where homomer `#110\\t2` has 110 columns and returns `(110,)`), or None if the
+    file does not start with a valid ColabFold header.
+    """
+    opener = gzip.open if str(path).endswith('.gz') else open
+    with opener(path, 'rb') as f:
+        for line in f:
+            line = line.replace(b'\x00', b'').strip()
+            if not line:
+                continue
+            if not line.startswith(b'#'):
+                return None
+            body = line[1:].strip()
+            if not body:
+                return None
+            parts = body.split()
+            if len(parts) > 2:
+                return None
+            try:
+                lengths = tuple(int(tok) for tok in parts[0].split(b','))
+            except ValueError:
+                return None
+            if not lengths or any(x <= 0 for x in lengths):
+                return None
+            if len(parts) == 2:
+                try:
+                    cards = tuple(int(tok) for tok in parts[1].split(b','))
+                except ValueError:
+                    return None
+                if len(cards) != len(lengths) or any(x <= 0 for x in cards):
+                    return None
+            return lengths
+    return None
 
 
 def read_alignment(path, max_gap_fraction=0.9):

@@ -14,7 +14,8 @@ import pytest
 import jdca
 from jdca import _jax as J
 from reference import (gaussdca_reference, humphreys_apc, humphreys_reference, indep_gaussdca_reference,
-                       overlap_weights_reference, ridge_reference, span_dca_reference, windowed_reference)
+                       overlap_weights_reference, ridge_reference, span_dca_multichain_reference,
+                       span_dca_reference, windowed_reference)
 
 DEVICES = ['cpu'] + (['gpu'] if J.device('auto').platform == 'gpu' else [])
 TOL = 2e-5                        # measured float32 error: ~1e-7 to ~1e-6 relative
@@ -274,20 +275,39 @@ def test_cli(tmp_path):
     i, j, s = jdca.ranking(jdca.gaussdca(jdca.read_alignment(aln), device='cpu').scores)
     assert len(rows) == len(i) and np.array_equal(rows[:, 0].astype(int), i + 1) and np.array_equal(rows[:, 1].astype(int), j + 1)
     assert np.allclose(rows[:, 2], s, rtol=1e-6)
-    for opts, call in ((['--method', 'humphreys'], lambda: jdca.humphreys_dca(aln, device='cpu')),
-                       (['--method', 'ridge'], lambda: jdca.ridge_dca(aln, device='cpu')),
-                       (['--method', 'span'], lambda: jdca.span_dca(aln, device='cpu')),
-                       (['--method', 'span', '--prior', 'ln21', '--score', 'fn'],
-                        lambda: jdca.span_dca(aln, prior='ln21', score='fn', device='cpu')),
-                       (['--mode', 'adaptive'], lambda: jdca.gaussdca(aln, mode='adaptive', device='cpu')),
-                       (['--mode', 'indep'], lambda: jdca.gaussdca(aln, mode='indep', device='cpu')),
-                       (['--mode', 'span'], lambda: jdca.gaussdca(aln, mode='span', device='cpu')),
-                       (['--window', '10'], lambda: jdca.gaussdca(aln, window=10, device='cpu'))):
+    for opts, call, rank_kw in (
+        (['--method', 'humphreys'], lambda: jdca.humphreys_dca(aln, device='cpu'), {}),
+        (['--method', 'ridge'], lambda: jdca.ridge_dca(aln, device='cpu'), {}),
+        (['--method', 'span'], lambda: jdca.span_dca(aln, device='cpu'), {}),
+        (['--method', 'span', '--prior', 'ln21', '--score', 'fn'],
+         lambda: jdca.span_dca(aln, prior='ln21', score='fn', device='cpu'), {}),
+        (['--method', 'span', '--chains', '15,15'],
+         lambda: jdca.span_dca(aln, chains=(15, 15), device='cpu'), {'chains': (15, 15)}),
+        (['--mode', 'adaptive'], lambda: jdca.gaussdca(aln, mode='adaptive', device='cpu'), {}),
+        (['--mode', 'indep'], lambda: jdca.gaussdca(aln, mode='indep', device='cpu'), {}),
+        (['--mode', 'span'], lambda: jdca.gaussdca(aln, mode='span', device='cpu'), {}),
+        (['--window', '10'], lambda: jdca.gaussdca(aln, window=10, device='cpu'), {}),
+    ):
         assert main([str(aln), '-o', str(out), '--device', 'cpu'] + opts) == 0
         rows = np.loadtxt(out)
-        i, j, s = jdca.ranking(call().scores)
+        i, j, s = jdca.ranking(call().scores, **rank_kw)
         assert np.array_equal(rows[:, 0].astype(int), i + 1) and np.array_equal(rows[:, 1].astype(int), j + 1), opts
         assert np.allclose(rows[:, 2], s, rtol=1e-6), opts
+    # Inter-chain boundary pair (15, 16) (1-based, |i-j|=1) must be present for --chains 15,15 despite --min-separation 5
+    assert main([str(aln), '-o', str(out), '--device', 'cpu', '--method', 'span', '--chains', '15,15']) == 0
+    rows_mc = np.loadtxt(out)
+    pairs_mc = set(zip(rows_mc[:, 0].astype(int), rows_mc[:, 1].astype(int)))
+    assert (15, 16) in pairs_mc and (14, 15) not in pairs_mc
+    # ColabFold header auto-detection and --no-chains-from-header in CLI
+    cf = tmp_path / 'complex.a3m'
+    cf.write_text('#15,15\t1,1\n' + aln.read_text())
+    assert main([str(cf), '-o', str(out), '--device', 'cpu', '--method', 'span']) == 0
+    rows_auto = np.loadtxt(out)
+    assert np.allclose(rows_auto, rows_mc, rtol=1e-6)
+    assert main([str(cf), '-o', str(out), '--device', 'cpu', '--method', 'span', '--no-chains-from-header']) == 0
+    rows_no = np.loadtxt(out)
+    i0, j0, s0 = jdca.ranking(jdca.span_dca(Z, device='cpu').scores)
+    assert np.array_equal(rows_no[:, 0].astype(int), i0 + 1) and np.allclose(rows_no[:, 2], s0, rtol=1e-6)
 
 
 @pytest.mark.skipif('gpu' not in DEVICES, reason='the server needs a GPU')
@@ -321,8 +341,12 @@ def test_server():
                 '          lambda d: jdca.gaussdca(Z, mode="adaptive", window=8, device=d),\n'
                 '          lambda d: jdca.indep_gaussdca(Z, device=d),\n'
                 '          lambda d: jdca.span_dca(Z, device=d),\n'
-                '          lambda d: jdca.span_dca(Z, prior="ln21", device=d)):\n'
-                '    assert np.array_equal(f("server").scores, f("gpu").scores, equal_nan=True), "server != local"\n'
+                '          lambda d: jdca.span_dca(Z, prior="ln21", device=d),\n'
+                '          lambda d: jdca.span_dca(Z, chains=(15, 20), device=d)):\n'
+                '    rs, rg = f("server"), f("gpu")\n'
+                '    assert np.array_equal(rs.scores, rg.scores, equal_nan=True), "server != local"\n'
+                '    if hasattr(rg, "pair_meff") and rg.pair_meff is not None:\n'
+                '        assert np.array_equal(rs.pair_meff, rg.pair_meff), "pair_meff mismatch"\n'
                 'try:\n'
                 '    jdca.server.request("gaussdca", Z, dict(mode="bogus"), required=True)\n'
                 'except ValueError as e:\n'
@@ -589,3 +613,270 @@ def test_span_gpu_memory_fallback(monkeypatch, capsys):
     got = jdca.span_dca(Z, device='gpu')
     assert np.max(np.abs(got.scores - cpu.scores)) < 1e-12
     assert 'does not fit in GPU memory' in capsys.readouterr().err
+
+
+def _make_hybrid_2ch(M_pair, M_u0, M_u1, L0, L1, seed=101, gap=0.15):
+    """Build synthetic 2-chain hybrid MSA [paired; unpaired_A; unpaired_B]."""
+    rng = np.random.default_rng(seed)
+    Zp = synthetic(M_pair, L0 + L1, seed=seed, gap=gap)
+    # Plant a strong inter-chain coevolving pair between col 2 (chain 0) and col L0+3 (chain 1)
+    aa = rng.integers(0, 20, size=M_pair, dtype=np.int8)
+    Zp[:, 2] = aa
+    Zp[:, L0 + 3] = (aa + 5) % 20
+    rows = [Zp]
+    if M_u0 > 0:
+        u0 = np.full((M_u0, L0 + L1), 20, dtype=np.int8)
+        u0[:, :L0] = synthetic(M_u0, L0, seed=seed + 1, gap=gap)
+        rows.append(u0)
+    if M_u1 > 0:
+        u1 = np.full((M_u1, L0 + L1), 20, dtype=np.int8)
+        u1[:, L0:] = synthetic(M_u1, L1, seed=seed + 2, gap=gap)
+        rows.append(u1)
+    return np.ascontiguousarray(np.vstack(rows))
+
+
+def _make_hybrid_3ch(seed=131):
+    """Build synthetic 3-chain partial-row hybrid MSA [A|B|C; A|---|C; A|B|---; A|---|---; ---|B|---; ---|---|C]."""
+    L0, L1, L2 = 18, 16, 14
+    Ltot = L0 + L1 + L2
+    Z_abc = synthetic(30, Ltot, seed=seed, gap=0.10)
+    Z_ac = np.full((18, Ltot), 20, dtype=np.int8)
+    Z_ac[:, :L0] = synthetic(18, L0, seed=seed + 1, gap=0.10)
+    Z_ac[:, L0 + L1:] = synthetic(18, L2, seed=seed + 2, gap=0.10)
+    Z_ab = np.full((16, Ltot), 20, dtype=np.int8)
+    Z_ab[:, :L0 + L1] = synthetic(16, L0 + L1, seed=seed + 3, gap=0.10)
+    Z_a = np.full((25, Ltot), 20, dtype=np.int8)
+    Z_a[:, :L0] = synthetic(25, L0, seed=seed + 4, gap=0.10)
+    Z_b = np.full((20, Ltot), 20, dtype=np.int8)
+    Z_b[:, L0:L0 + L1] = synthetic(20, L1, seed=seed + 5, gap=0.10)
+    Z_c = np.full((22, Ltot), 20, dtype=np.int8)
+    Z_c[:, L0 + L1:] = synthetic(22, L2, seed=seed + 6, gap=0.10)
+    return np.ascontiguousarray(np.vstack([Z_abc, Z_ac, Z_ab, Z_a, Z_b, Z_c])), (L0, L1, L2)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('force_route', ['woodbury', 'direct'])
+@pytest.mark.parametrize('score,use_apc', [('pc', True), ('fn', True), ('pc', False)])
+def test_span_dca_multichain_vs_float64_ref(device, force_route, score, use_apc):
+    """2-chain and 3-chain partial-row multichain span_dca match float64 reference on CPU and GPU (Woodbury & Direct)."""
+    import pickle
+    Z2 = _make_hybrid_2ch(55, 40, 35, 22, 18, seed=107)
+    S_ref2, m_ref2, wi_ref2, pm_ref2 = span_dca_multichain_reference(Z2, (22, 18), score=score, use_apc=use_apc)
+    r2 = jdca.span_dca(Z2, chains=(22, 18), score=score, use_apc=use_apc, device=device, force_route=force_route)
+    assert isinstance(r2, jdca.IndepDCA) and isinstance(r2, jdca.SpanDCA) and len(r2) == 4
+    s_u, m_u, th_u, w_u = r2
+    assert s_u is r2.scores and m_u == r2.meff and th_u == pytest.approx(0.2, rel=1e-12) and w_u is r2.col_meff
+    assert r2.meff == pytest.approx(m_ref2, rel=1e-5)
+    assert np.max(np.abs(r2.col_meff - wi_ref2)) / max(wi_ref2.max(), 1.0) < 1e-5
+    assert r2.pair_meff.shape == (2, 2) and np.allclose(r2.pair_meff, pm_ref2, rtol=1e-5, atol=1e-5)
+    assert np.max(np.abs(r2.scores - S_ref2)) < 1e-4
+    r2_pkl = pickle.loads(pickle.dumps(r2))
+    assert np.array_equal(r2_pkl.scores, r2.scores) and np.array_equal(r2_pkl.pair_meff, r2.pair_meff)
+
+    Z3, ch3 = _make_hybrid_3ch(seed=137)
+    S_ref3, m_ref3, wi_ref3, pm_ref3 = span_dca_multichain_reference(Z3, ch3, score=score, use_apc=use_apc)
+    r3 = jdca.span_dca(Z3, chains=ch3, score=score, use_apc=use_apc, device=device, force_route=force_route)
+    assert r3.meff == pytest.approx(m_ref3, rel=1e-5)
+    assert r3.pair_meff.shape == (3, 3) and np.allclose(r3.pair_meff, pm_ref3, rtol=1e-5, atol=1e-5)
+    assert np.max(np.abs(r3.scores - S_ref3)) < 1e-4
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_span_dca_multichain_invariants_and_edges(device):
+    """K=1 bit-exactness, 0-paired exact zero, unobserved-pair collider immunity, conserved cols, non-windowed Woodbury."""
+    # 1. K=1 bit-exact to chains=None
+    Z1 = synthetic(60, 30, seed=141, gap=0.2)
+    r_none = jdca.span_dca(Z1, device=device)
+    r_one = jdca.span_dca(Z1, chains=(30,), device=device)
+    assert r_none.pair_meff is None
+    assert r_one.pair_meff.shape == (1, 1) and r_one.pair_meff[0, 0] == r_one.meff
+    assert np.array_equal(r_none.scores, r_one.scores) and np.array_equal(r_none.col_meff, r_one.col_meff)
+
+    # 2. Purely unpaired (only query row 0 spans both chains; all other rows are single-chain) -> exact 0 inter-chain
+    Z_unp = _make_hybrid_2ch(1, 50, 45, 20, 18, seed=149)
+    r_unp = jdca.span_dca(Z_unp, chains=(20, 18), device=device)
+    assert np.all(r_unp.scores[:20, 20:] == 0.0) and np.all(r_unp.scores[20:, :20] == 0.0)
+    assert r_unp.pair_meff[0, 1] == 0.0 and r_unp.pair_meff[1, 0] == 0.0
+    assert r_unp.pair_meff[0, 0] > 1.0 and r_unp.pair_meff[1, 1] > 1.0
+
+    # 3. Unobserved pair (A, C) in bridged 3-chain [A|B|---; ---|B|C] -> exact 0 on (A, C) for both use_apc=True & False
+    L0, L1, L2 = 16, 16, 16
+    Z_ab = np.full((40, L0 + L1 + L2), 20, dtype=np.int8)
+    Z_ab[:, :L0 + L1] = synthetic(40, L0 + L1, seed=151, gap=0.1)
+    Z_bc = np.full((40, L0 + L1 + L2), 20, dtype=np.int8)
+    Z_bc[:, L0:] = synthetic(40, L1 + L2, seed=152, gap=0.1)
+    Z_bridge = np.ascontiguousarray(np.vstack([Z_ab, Z_bc]))
+    for ua in (True, False):
+        rb = jdca.span_dca(Z_bridge, chains=(L0, L1, L2), use_apc=ua, device=device)
+        assert np.all(rb.scores[:L0, L0 + L1:] == 0.0) and np.all(rb.scores[L0 + L1:, :L0] == 0.0)
+        assert rb.pair_meff[0, 2] == 0.0 and rb.pair_meff[2, 0] == 0.0
+        assert rb.pair_meff[0, 1] > 1.0 and rb.pair_meff[1, 2] > 1.0
+
+    # 4. Disjoint 4-chain sub-complexes [A|B|---|---; ---|---|C|D]
+    Z_d4 = np.full((70, 56), 20, dtype=np.int8)
+    Z_d4[:35, :28] = synthetic(35, 28, seed=157, gap=0.1)
+    Z_d4[35:, 28:] = synthetic(35, 28, seed=158, gap=0.1)
+    rd4 = jdca.span_dca(Z_d4, chains=(14, 14, 14, 14), device=device)
+    assert np.all(rd4.scores[:28, 28:] == 0.0) and np.all(rd4.pair_meff[:2, 2:] == 0.0)
+
+    # 5. 100%-conserved columns in both chains -> exact 0 (no negative stripe from apc_rect)
+    Z_cons = _make_hybrid_2ch(60, 20, 20, 20, 18, seed=163, gap=0.05)
+    Z_cons[:, 0] = 0
+    Z_cons[:, 20] = 1
+    rc = jdca.span_dca(Z_cons, chains=(20, 18), device=device)
+    assert np.all(rc.scores[0, 20:] == 0.0) and np.all(rc.scores[:20, 20] == 0.0)
+
+    # 6. Non-windowed paired Woodbury: L0+L1 = 140 > win_thresh=100 must NOT zero inter-chain pairs at |i-j| > 40
+    Z_long = _make_hybrid_2ch(50, 20, 20, 70, 70, seed=167, gap=0.1)
+    rl_small_win = jdca.span_dca(Z_long, chains=(70, 70), win_thresh=100, win_half=40, device=device)
+    rl_full = jdca.span_dca(Z_long, chains=(70, 70), win_thresh=1200, win_half=500, device=device)
+    assert np.max(np.abs(rl_small_win.scores[:70, 70:] - rl_full.scores[:70, 70:])) < 1e-12
+    assert rl_small_win.scores[2, 73] == rl_small_win.scores[:70, 70:].max() and rl_small_win.scores[2, 73] > 0.03
+
+    # 7. Large K>=3 Direct pairwise fallback (L_comp > win_thresh with force_route='direct')
+    Z3, ch3 = _make_hybrid_3ch(seed=173)
+    r3_pw = jdca.span_dca(Z3, chains=ch3, win_thresh=40, win_half=15, force_route='direct', device=device)
+    assert np.isfinite(r3_pw.scores).all() and r3_pw.pair_meff.shape == (3, 3) and r3_pw.pair_meff[0, 2] > 1.0
+
+    # 8. Custom w_raw and validation errors
+    Z2 = _make_hybrid_2ch(40, 15, 15, 16, 14, seed=179)
+    rw = jdca.span_dca(Z2, chains=(16, 14), w_raw=np.ones(len(Z2)), device=device)
+    assert np.isfinite(rw.scores).all()
+    for bad_ch in ((0, 30), (10, 10), '16,14', (True, 29), ()):
+        with pytest.raises(ValueError):
+            jdca.span_dca(Z2, chains=bad_ch, device=device)
+    with pytest.raises(ValueError):
+        jdca.span_dca(Z2, chains_from_header='yes', device=device)
+
+
+def test_read_chains_and_header_detection(tmp_path):
+    """ColabFold #L1,L2,...\\tC1,C2,... header parsing, auto-detection, homomers, NUL bytes, and override warning."""
+    Z = _make_hybrid_2ch(50, 20, 20, 18, 14, seed=181)
+    body = ''.join(f'>s{k}\n' + ''.join('ACDEFGHIKLMNPQRSTVWY-'[c] for c in row) + '\n' for k, row in enumerate(Z))
+
+    # Heterodimer header + trailing NUL byte
+    p_het = tmp_path / 'het.a3m'
+    p_het.write_bytes(b'#18,14\t1,1\x00\n' + body.encode() + b'\x00')
+    assert jdca.read_chains(p_het) == (18, 14)
+    r_auto = jdca.span_dca(p_het, device='cpu')
+    r_exp = jdca.span_dca(Z, chains=(18, 14), device='cpu')
+    assert np.array_equal(r_auto.scores, r_exp.scores) and np.array_equal(r_auto.pair_meff, r_exp.pair_meff)
+
+    # chains_from_header=False ignores the header
+    r_ign = jdca.span_dca(p_het, chains_from_header=False, device='cpu')
+    r_sc = jdca.span_dca(Z, device='cpu')
+    assert r_ign.pair_meff is None and np.array_equal(r_ign.scores, r_sc.scores)
+
+    # Explicit chains overrides header with UserWarning; chains_from_header=False silences it
+    with pytest.warns(UserWarning, match='overrides header'):
+        r_ovr = jdca.span_dca(p_het, chains=(16, 16), device='cpu')
+    assert np.array_equal(r_ovr.scores, jdca.span_dca(Z, chains=(16, 16), device='cpu').scores)
+    import warnings
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter('always')
+        jdca.span_dca(p_het, chains=(16, 16), chains_from_header=False, device='cpu')
+    assert not any(issubclass(w.category, UserWarning) for w in rec)
+
+    # Homomer #32\t2 stays single-chain; heterotetramer #18,14\t2,2 parses (18, 14); gzipped & comment headers
+    p_hom = tmp_path / 'hom.a3m'
+    p_hom.write_text('#32\t2\n' + body)
+    assert jdca.read_chains(p_hom) == (32,)
+    assert jdca.span_dca(p_hom, device='cpu').pair_meff is None
+
+    p_gz = tmp_path / 'het.a3m.gz'
+    with gzip.open(p_gz, 'wb') as f:
+        f.write(b'#18,14\t2,2\n' + body.encode())
+    assert jdca.read_chains(p_gz) == (18, 14)
+
+    p_cmt = tmp_path / 'cmt.a3m'
+    p_cmt.write_text('# generated by hhblits\n' + body)
+    assert jdca.read_chains(p_cmt) is None
+
+    p_bad = tmp_path / 'bad.a3m'
+    p_bad.write_text('#10,10\t1,1\n' + body)
+    with pytest.raises(ValueError, match='sum to'):
+        jdca.span_dca(p_bad, device='cpu')
+    assert jdca.span_dca(p_bad, chains_from_header=False, device='cpu').pair_meff is None
+
+
+def test_apc_rect_block_zscore_and_ranking():
+    """Tukey apc_rect rank-1 nulling + conserved guard, apc_block symmetry, block_zscore gating/clipping, ranking chains."""
+    rng = np.random.default_rng(191)
+    # 1. Pure rank-1 CLT multiplicative background K * exp(u_i + v_j) is nulled exactly by Tukey apc_rect
+    C = 0.2 + 0.8 * rng.random((20, 25))
+    u = rng.normal(-2.0, 0.5, size=20)
+    v = rng.normal(-2.0, 0.5, size=25)
+    S_bg = np.sqrt(C) * np.exp(u[:, None] + v[None, :])
+    assert np.max(np.abs(jdca.apc_rect(S_bg, C))) < 1e-12
+    # Guarded conserved zero row/col & C == 0 masking
+    S_bg[0, :] = 0.0
+    S_bg[:, 1] = 0.0
+    C[3, 4] = 0.0
+    S_bg[3, 4] = 5.0
+    out_r = jdca.apc_rect(S_bg, C)
+    assert np.all(out_r[0, :] == 0.0) and np.all(out_r[:, 1] == 0.0) and out_r[3, 4] == 0.0
+
+    # 2. apc_block combines apc_sqrt on diagonals + apc_rect symmetrically on off-diagonals
+    A = rng.random((30, 30)); S = 0.5 * (A + A.T); np.fill_diagonal(S, 0.0)
+    C2 = 0.5 * (rng.random((30, 30)) + 0.5); C2 = 0.5 * (C2 + C2.T); np.fill_diagonal(C2, 0.0)
+    B = jdca.apc_block(S, C2, (12, 18))
+    assert np.allclose(B, B.T) and np.all(np.diag(B) == 0.0)
+    assert np.allclose(B[:12, :12], jdca.apc_sqrt(S[:12, :12], C2[:12, :12]))
+    assert np.allclose(B[:12, 12:], jdca.apc_rect(S[:12, 12:], C2[:12, 12:]))
+
+    # 3. block_zscore: K=1 monomer standardization, K=2 null gate rejects noise & low meff, passes strong signal, clips inter
+    S_blk = rng.normal(0.0, 0.02, size=(50, 50))
+    S_blk = 0.5 * (S_blk + S_blk.T)
+    np.fill_diagonal(S_blk, 0.0)
+    Z_noise, g_noise = jdca.block_zscore(S_blk, chains=(25, 25), pair_meff=np.full((2, 2), 50.0), return_gate=True)
+    assert g_noise[0, 1] == 0.0 and np.all(Z_noise[:25, 25:] == 0.0)
+    assert g_noise[0, 0] == 1.0 and np.any(Z_noise[:25, :25] != 0.0)
+    S_sig = S_blk.copy()
+    for p, q in ((3, 28), (4, 29), (5, 30)):
+        S_sig[p, q] = S_sig[q, p] = 0.5
+    Z_sig, g_sig = jdca.block_zscore(S_sig, chains=(25, 25), pair_meff=np.full((2, 2), 50.0), clip=(-2.0, 5.0), return_gate=True)
+    assert g_sig[0, 1] == 1.0 and Z_sig[3, 28] == pytest.approx(5.0) and Z_sig[:25, 25:].min() >= -2.0
+    Z_low, g_low = jdca.block_zscore(S_sig, chains=(25, 25), pair_meff=np.array([[50.0, 1.5], [1.5, 50.0]]), return_gate=True)
+    assert g_low[0, 1] == 0.0 and np.all(Z_low[:25, 25:] == 0.0)
+
+    # 4. ranking(..., chains=...) applies min_separation intra-chain only
+    S_rk = np.zeros((20, 20))
+    S_rk[9, 10] = S_rk[10, 9] = 10.0   # inter-chain boundary pair (|i-j|=1)
+    S_rk[8, 9] = S_rk[9, 8] = 9.0      # intra-chain adjacent pair (|i-j|=1)
+    S_rk[0, 6] = S_rk[6, 0] = 5.0      # intra-chain sep=6 pair
+    i_sc, j_sc, _ = jdca.ranking(S_rk, min_separation=5)
+    assert (9, 10) not in set(zip(i_sc, j_sc)) and (0, 6) in set(zip(i_sc, j_sc))
+    i_mc, j_mc, s_mc = jdca.ranking(S_rk, min_separation=5, chains=(10, 10))
+    assert (i_mc[0], j_mc[0]) == (9, 10) and s_mc[0] == 10.0
+    assert (8, 9) not in set(zip(i_mc, j_mc)) and (0, 6) in set(zip(i_mc, j_mc))
+
+
+@pytest.mark.skipif('gpu' not in DEVICES, reason='needs a GPU')
+def test_span_multichain_gpu_oom_fallback(monkeypatch, capsys):
+    """Multichain span_dca falls back cleanly on GPU OOM (2-chain -> CPU; 3-chain -> pairwise 2-chain)."""
+    from jdca import span
+
+    def oom(*a, **k):
+        raise RuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 9.99GiB.')
+
+    # 2-chain OOM -> CPU paired core
+    Z2 = _make_hybrid_2ch(50, 20, 20, 20, 18, seed=197)
+    cpu2 = jdca.span_dca(Z2, chains=(20, 18), device='cpu')
+    monkeypatch.setattr(span, '_paired_core_jax', oom)
+    got2 = jdca.span_dca(Z2, chains=(20, 18), device='gpu')
+    assert np.max(np.abs(got2.scores - cpu2.scores)) < 1e-4
+    assert 'does not fit in GPU memory' in capsys.readouterr().err
+
+    # 3-chain OOM -> pairwise 2-chain solves
+    Z3, ch3 = _make_hybrid_3ch(seed=199)
+    orig = span._paired_core_jax
+
+    def oom_3ch(Z_p, chains, *a, **k):
+        if len(chains) >= 3:
+            raise RuntimeError('RESOURCE_EXHAUSTED: Out of memory')
+        return orig(Z_p, chains, *a, **k)
+
+    monkeypatch.setattr(span, '_paired_core_jax', oom_3ch)
+    got3 = jdca.span_dca(Z3, chains=ch3, device='gpu')
+    assert np.isfinite(got3.scores).all() and got3.pair_meff.shape == (3, 3) and got3.pair_meff[0, 2] > 1.0
+    assert 'falling back to pairwise 2-chain solves' in capsys.readouterr().err

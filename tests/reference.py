@@ -382,3 +382,231 @@ def span_dca_reference(Z, prior='auto', score='pc', threshold=0.8, min_ov=15, co
         S = S - K * (np.outer(m_i, m_i) / denom)
         np.fill_diagonal(S, 0.0)
     return S, W_med, W_i
+
+
+def _apc_rect_reference(S_ab, C_ab, n_iter=3):
+    S = np.asarray(S_ab, dtype=np.float64)
+    C = np.maximum(np.asarray(C_ab, dtype=np.float64), 0.0)
+    if C.sum() < 1e-8:
+        return np.zeros_like(S)
+    K = np.sqrt(C)
+    ok = (C > 1e-6) & (S > 1e-12) & np.isfinite(S)
+    if int(ok.sum()) < 4:
+        return np.where(ok, S, 0.0)
+    fit = (C > 0.01) & ok
+    r_emp = ok.any(axis=1) & (~fit.any(axis=1))
+    c_emp = ok.any(axis=0) & (~fit.any(axis=0))
+    if r_emp.any():
+        fit[r_emp] = ok[r_emp]
+    if c_emp.any():
+        fit[:, c_emp] = ok[:, c_emp]
+    row_ok = fit.any(axis=1)
+    col_ok = fit.any(axis=0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        L = np.where(fit, np.log(np.maximum(S / np.maximum(K, 1e-6), 1e-12)), np.nan)
+    a = np.zeros(S.shape[0], dtype=np.float64)
+    b = np.zeros(S.shape[1], dtype=np.float64)
+    R = L.copy()
+    for _ in range(n_iter):
+        if row_ok.any():
+            dr = np.zeros(S.shape[0], dtype=np.float64)
+            dr[row_ok] = np.nanmedian(R[row_ok], axis=1)
+            a += dr
+            R = R - dr[:, None]
+        if col_ok.any():
+            dc = np.zeros(S.shape[1], dtype=np.float64)
+            dc[col_ok] = np.nanmedian(R[:, col_ok], axis=0)
+            b += dc
+            R = R - dc[None, :]
+    valid_rc = row_ok[:, None] & col_ok[None, :]
+    bg = np.where(valid_rc, K * np.exp(np.clip(a[:, None] + b[None, :], -30.0, 30.0)), 0.0)
+    return np.where(valid_rc & (C > 1e-6), S - bg, 0.0)
+
+
+def span_dca_multichain_reference(Z, chains, prior='auto', score='pc', threshold=0.8, min_ov=15,
+                                  coverage_quantile=0.75, use_apc=True):
+    """Direct float64 dense-inverse reference for 2-Tier multichain `span_dca(Z, chains=...)`."""
+    Z = np.asarray(Z, np.int64)
+    chains = tuple(int(x) for x in chains)
+    M, Ltot = Z.shape
+    q = 21
+    if len(chains) == 1:
+        S, W_med, W_i = span_dca_reference(Z, prior=prior, score=score, threshold=threshold, min_ov=min_ov,
+                                           coverage_quantile=coverage_quantile, use_apc=use_apc)
+        return S, W_med, W_i, np.array([[W_med]], dtype=np.float64)
+    if prior in ('auto', 'sqrt20'):
+        c = float(np.sqrt(20.0))
+    elif prior == 'ln21':
+        c = float(np.log(21.0))
+    else:
+        c = float(prior)
+
+    sls, off = [], 0
+    for Lc in chains:
+        sls.append(slice(off, off + Lc))
+        off += Lc
+    K = len(chains)
+    pres = np.column_stack([(Z[:, sl] < 20).any(axis=1) for sl in sls])
+
+    S_out = np.zeros((Ltot, Ltot), dtype=np.float64)
+    W_intra = np.zeros(Ltot, dtype=np.float64)
+    pair_meff = np.zeros((K, K), dtype=np.float64)
+    for k, sl in enumerate(sls):
+        rk = np.flatnonzero(pres[:, k])
+        if len(rk) < 2:
+            W_intra[sl] = float(len(rk))
+            pair_meff[k, k] = float(len(rk))
+            continue
+        Sk, Wmk, Wk = span_dca_reference(Z[rk, sl], prior=prior, score=score, threshold=threshold, min_ov=min_ov,
+                                         coverage_quantile=coverage_quantile, use_apc=use_apc)
+        S_out[sl, sl] = Sk
+        W_intra[sl] = Wk
+        pair_meff[k, k] = float(Wmk)
+
+    co_cnt = pres.astype(np.int32).T @ pres.astype(np.int32)
+    seen = [False] * K
+    comps = []
+    for k in range(K):
+        if seen[k]:
+            continue
+        stk, comp = [k], []
+        seen[k] = True
+        while stk:
+            u = stk.pop()
+            comp.append(u)
+            for v in range(K):
+                if not seen[v] and co_cnt[u, v] >= 2:
+                    seen[v] = True
+                    stk.append(v)
+        if len(comp) >= 2:
+            comps.append(sorted(comp))
+
+    for comp in comps:
+        idx_p = np.flatnonzero(pres[:, comp].sum(axis=1) >= 2)
+        if len(idx_p) < 2:
+            continue
+        c_chains = [chains[k] for k in comp]
+        c_cols = np.concatenate([np.arange(sls[k].start, sls[k].stop) for k in comp])
+        Zp = Z[idx_p][:, c_cols]
+        Mp, Lp = Zp.shape
+        c_sls, coff = [], 0
+        for Lc in c_chains:
+            c_sls.append(slice(coff, coff + Lc))
+            coff += Lc
+
+        pres_p = np.column_stack([(Zp[:, sl] < 20).any(axis=1) for sl in c_sls])
+        uniq_pats, pat_inv = np.unique(pres_p, axis=0, return_inverse=True)
+        w_ov = np.zeros(Mp, dtype=np.float64)
+        for pi, pat in enumerate(uniq_pats):
+            if not pat.any():
+                continue
+            rp = np.flatnonzero(pat_inv == pi)
+            rsup = np.flatnonzero(pres_p[:, pat].all(axis=1))
+            cols = np.concatenate([np.arange(c_sls[k].start, c_sls[k].stop) for k in range(len(c_chains)) if pat[k]])
+            w_sup, _ = overlap_weights_reference(Zp[rsup][:, cols], threshold=threshold, min_ov=min_ov)
+            w_ov[rp] = w_sup[np.searchsorted(rsup, rp)]
+
+        mask_np = np.zeros((Mp, Lp), dtype=bool)
+        q_mk = np.zeros((Mp, len(c_chains)), dtype=np.float64)
+        for k, sl in enumerate(c_sls):
+            Zk = Zp[:, sl]
+            Ok = (Zk < 20)
+            any_ng = Ok.any(axis=1)
+            if any_ng.any():
+                Lk = c_chains[k]
+                first = np.argmax(Ok, axis=1)
+                last = Lk - 1 - np.argmax(Ok[:, ::-1], axis=1)
+                cc = np.arange(Lk)[None, :]
+                mask_np[:, sl] = (cc >= first[:, None]) & (cc <= last[:, None]) & any_ng[:, None]
+                O_pres = Ok[any_ng]
+                sl_k = O_pres.sum(axis=1).astype(np.float64)
+                ul = np.unique(sl_k.astype(np.int32))
+                Wu = np.zeros((len(ul), Lk), dtype=np.float64)
+                for ii, lv in enumerate(ul):
+                    sel = (sl_k.astype(np.int32) == lv)
+                    Wu[ii] = w_ov[any_ng][sel] @ O_pres[sel].astype(np.float64)
+                cw = np.cumsum(Wu, axis=0)
+                Wi_k = cw[-1]
+                Lq = np.where(Wi_k > 0.0, ul[np.argmax(cw >= (coverage_quantile * Wi_k)[None, :], axis=0)].astype(np.float64), 1.0)
+                Ldom = (O_pres.astype(np.float64) @ Lq) / np.maximum(sl_k, 1.0)
+                q_mk[any_ng, k] = np.where(sl_k > 0.0, np.minimum(1.0, sl_k / np.maximum(Ldom, 1.0)), 0.0)
+
+        w_col = np.zeros((Mp, Lp), dtype=np.float64)
+        w_occ = np.zeros((Mp, Lp), dtype=np.float64)
+        Op = (Zp < 20)
+        for k, sl in enumerate(c_sls):
+            wk = (w_ov * q_mk[:, k])[:, None]
+            w_col[:, sl] = wk * mask_np[:, sl]
+            w_occ[:, sl] = wk * Op[:, sl]
+        sw_col = np.sqrt(w_col)
+        sw_occ = np.sqrt(w_occ)
+        W_ij = sw_occ.T @ sw_occ
+        W_span_ij = sw_col.T @ sw_col
+        W_i = np.diag(W_ij).copy()
+        active = W_i > 0.0
+        if int(active.sum()) < 2:
+            continue
+        W_span = np.where(active, np.diag(W_span_ij), 0.0)
+        W_span_eff = np.where(np.outer(active, active), W_span_ij, 0.0)
+        C_span = W_span_eff / np.sqrt(np.maximum(np.outer(W_span, W_span), 1e-12))
+        np.fill_diagonal(C_span, 0.0)
+
+        W_dom = np.zeros(Lp, dtype=np.float64)
+        for k, sl in enumerate(c_sls):
+            mk = (mask_np[:, sl] & active[None, sl]).astype(np.float64)
+            wk = w_ov * q_mk[:, k]
+            Wsk = W_span[sl]
+            sl_m = mk.sum(axis=1)
+            Dm = (mk @ Wsk) / np.maximum(sl_m, 1.0)
+            invD = np.where(sl_m > 0.5, wk / np.maximum(Dm, 1e-12), 0.0) @ mk
+            W_dom[sl] = np.where(Wsk > 0.0, np.maximum(Wsk, Wsk / np.maximum(invD, 1e-12)), 0.0)
+
+        lam_L = np.where(active, np.maximum(c / np.sqrt(np.maximum(W_i, 1.0)), 1e-4), 1.0)
+        sc_act = np.where(active & (W_span > 0.0), 1.0 / np.sqrt(np.maximum(W_dom, 1e-12)), 0.0)
+
+        D = Lp * q
+        C_emp = np.zeros((D, D), dtype=np.float64)
+        X_all = np.eye(q, dtype=np.float64)[Zp]
+        for pi, pat in enumerate(uniq_pats):
+            if not pat.any():
+                continue
+            rp = np.flatnonzero(pat_inv == pi)
+            wp_col = w_col[rp]
+            Wsp = wp_col.sum(axis=0)
+            frp = np.einsum('ml,mla->la', wp_col, X_all[rp])
+            fp = np.where(Wsp[:, None] > 1e-12, frp / np.maximum(Wsp[:, None], 1e-12), 0.0)
+            sw = np.sqrt(wp_col) * sc_act[None, :]
+            R = (sw[:, :, None] * (X_all[rp] - fp[None, :, :])).reshape(len(rp), D)
+            C_emp += R.T @ R
+
+        P = np.linalg.inv(C_emp + np.diag(np.repeat(lam_L, q)))
+        d = np.sqrt(np.maximum(np.diag(P), 1e-12))
+        Sp = np.zeros((Lp, Lp), dtype=np.float64)
+        for i in range(Lp - 1):
+            for j in range(i + 1, Lp):
+                B = P[i * q:i * q + 20, j * q:j * q + 20]
+                if score == 'pc':
+                    B = B / np.outer(d[i * q:i * q + 20], d[j * q:j * q + 20])
+                else:
+                    B = B - B.mean(0, keepdims=True) - B.mean(1, keepdims=True) + B.mean()
+                Sp[i, j] = Sp[j, i] = np.sqrt((B ** 2).sum())
+
+        for a in range(len(comp)):
+            ka = comp[a]
+            for b in range(a + 1, len(comp)):
+                kb = comp[b]
+                if co_cnt[ka, kb] < 2:
+                    continue
+                sa, sb = c_sls[a], c_sls[b]
+                blk = _apc_rect_reference(Sp[sa, sb], C_span[sa, sb]) if use_apc else np.where(C_span[sa, sb] > 1e-6, Sp[sa, sb], 0.0)
+                S_out[sls[ka], sls[kb]] = blk
+                S_out[sls[kb], sls[ka]] = blk.T
+                wab = W_ij[sa, sb]
+                pos_ab = wab[wab > 0.0]
+                pm = float(np.median(pos_ab)) if len(pos_ab) else 0.0
+                pair_meff[ka, kb] = pair_meff[kb, ka] = pm
+
+    np.fill_diagonal(S_out, 0.0)
+    pos = W_intra[W_intra >= 1.0]
+    W_med = float(np.median(pos)) if len(pos) else 1.0
+    return S_out, W_med, W_intra, pair_meff

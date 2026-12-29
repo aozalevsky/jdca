@@ -21,16 +21,50 @@ with zero empirically fitted constants:
 """
 import math
 import sys
+import warnings
 
 import numpy as np
 
 from . import _jax as J
-from .alignment import GAP, Q, as_codes, is_path
+from .alignment import GAP, Q, as_codes, is_path, read_chains
 from .gauss import IndepDCA, _TILE, _connected_components, _occ_gram
-from .weights import overlap_weights
+from .weights import overlap_counts, overlap_weights
 
 _SPAN_CHUNK = 2048
 _MAX_PF_MODES = 16
+
+
+class SpanDCA(IndepDCA):
+    """span_dca result: 4-tuple (scores, meff, theta, col_meff) compatible with IndepDCA, plus optional (K, K) `pair_meff`."""
+
+    def __new__(cls, scores, meff, theta, col_meff, pair_meff=None):
+        self = super().__new__(cls, scores, meff, theta, col_meff)
+        self.pair_meff = pair_meff
+        return self
+
+    def __reduce__(self):
+        return (self.__class__, tuple(self) + (self.pair_meff,))
+
+
+def _validate_chains(chains, L):
+    if isinstance(chains, (str, bytes)) or not hasattr(chains, '__iter__'):
+        raise ValueError(f'chains={chains!r}: expected None or a sequence of positive integers summing to L={L}')
+    out = []
+    for x in chains:
+        if isinstance(x, bool) or not isinstance(x, (int, np.integer)) or int(x) < 1:
+            raise ValueError(f'chains={chains!r}: every chain length must be a positive integer')
+        out.append(int(x))
+    if not out or sum(out) != L:
+        raise ValueError(f'chains={tuple(out)} must be positive integers summing to L={L}')
+    return tuple(out)
+
+
+def _chain_slices(chains):
+    out, off = [], 0
+    for Lc in chains:
+        out.append(slice(off, off + Lc))
+        off += Lc
+    return out
 
 
 def resolve_span_prior(prior):
@@ -70,6 +104,158 @@ def apc_sqrt(S, C):
     out = S - K * (np.outer(m_i, m_i) / denom)
     np.fill_diagonal(out, 0.0)
     return out
+
+
+def apc_rect(S_ab, C_ab, n_iter=3):
+    """Zero-parameter Tukey (1977) L1 median-polish rectangular APC on log(S_ij / sqrt(C_ij)).
+
+    Fits additive row/column log-background effects robustly on active entries (preferring C > 0.01 per row/column,
+    falling back to C > 1e-6), guarded against 100%-conserved zero rows/columns, and masks C_ab <= 1e-6 to 0.0.
+    """
+    S = np.asarray(S_ab, dtype=np.float64)
+    C = np.maximum(np.asarray(C_ab, dtype=np.float64), 0.0)
+    if S.ndim != 2 or C.shape != S.shape:
+        raise ValueError(f'S_ab shape {S.shape} != C_ab shape {C.shape} (expected matching 2D matrices)')
+    if isinstance(n_iter, bool) or not isinstance(n_iter, (int, np.integer)) or int(n_iter) < 1:
+        raise ValueError(f'n_iter={n_iter!r}: expected a positive integer')
+    if C.sum() < 1e-8:
+        return np.zeros_like(S)
+    K = np.sqrt(C)
+    ok = (C > 1e-6) & (S > 1e-12) & np.isfinite(S)
+    if int(ok.sum()) < 4:
+        return np.where(ok, S, 0.0)
+    fit = (C > 0.01) & ok
+    row_fit_empty = ok.any(axis=1) & (~fit.any(axis=1))
+    col_fit_empty = ok.any(axis=0) & (~fit.any(axis=0))
+    if row_fit_empty.any():
+        fit[row_fit_empty] = ok[row_fit_empty]
+    if col_fit_empty.any():
+        fit[:, col_fit_empty] = ok[:, col_fit_empty]
+    row_ok = fit.any(axis=1)
+    col_ok = fit.any(axis=0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        L = np.where(fit, np.log(np.maximum(S / np.maximum(K, 1e-6), 1e-12)), np.nan)
+    a = np.zeros(S.shape[0], dtype=np.float64)
+    b = np.zeros(S.shape[1], dtype=np.float64)
+    R = L.copy()
+    for _ in range(int(n_iter)):
+        if row_ok.any():
+            dr = np.zeros(S.shape[0], dtype=np.float64)
+            dr[row_ok] = np.nanmedian(R[row_ok], axis=1)
+            a += dr
+            R = R - dr[:, None]
+        if col_ok.any():
+            dc = np.zeros(S.shape[1], dtype=np.float64)
+            dc[col_ok] = np.nanmedian(R[:, col_ok], axis=0)
+            b += dc
+            R = R - dc[None, :]
+    valid_rc = row_ok[:, None] & col_ok[None, :]
+    bg = np.where(valid_rc, K * np.exp(np.clip(a[:, None] + b[None, :], -30.0, 30.0)), 0.0)
+    return np.where(valid_rc & (C > 1e-6), S - bg, 0.0)
+
+
+def apc_block(S, C, chains, n_iter=3):
+    """Block-aware CLT-scaled APC: `apc_sqrt` on intra-chain diagonal blocks + Tukey `apc_rect` on inter-chain blocks."""
+    S = np.asarray(S, dtype=np.float64)
+    C = np.maximum(np.asarray(C, dtype=np.float64), 0.0)
+    if S.ndim != 2 or S.shape[0] != S.shape[1] or C.shape != S.shape:
+        raise ValueError(f'S shape {S.shape} and C shape {C.shape} must be matching square 2D matrices')
+    chains = _validate_chains(chains, S.shape[0])
+    out = np.zeros_like(S)
+    sls = _chain_slices(chains)
+    for a, sa in enumerate(sls):
+        out[sa, sa] = apc_sqrt(S[sa, sa], C[sa, sa])
+        for b in range(a + 1, len(sls)):
+            sb = sls[b]
+            blk = apc_rect(S[sa, sb], C[sa, sb], n_iter=n_iter)
+            out[sa, sb] = blk
+            out[sb, sa] = blk.T
+    np.fill_diagonal(out, 0.0)
+    return out
+
+
+def block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_gate=True, null_margin=2.0,
+                 clip=None, return_gate=False):
+    """Block-calibrated Z-score map for single- or multi-chain DCA score matrices.
+
+    - Diagonal (intra-chain) blocks (k, k): mean/std over finite entries with |i - j| >= `min_sep` (exact monomer Z-score).
+    - Off-diagonal (inter-chain) blocks (a, b): mean/std over active finite non-zero entries, gated by paired depth
+      `pair_meff[a, b]` (0 below 2.0, linear ramp [2.0, `meff_min`], 1 above) and extreme-value null floor
+      `g_sig = clip((z_top3 - (sqrt(2 ln N_act) + 2.0)) / null_margin, 0, 1)` when `null_gate=True`.
+    - Optional `clip=(lo, hi)` clips active gated inter-chain Z-scores (leaving intra-chain blocks untouched).
+    Returns Z (L, L) float64, or (Z, gate) with symmetric (K, K) gate matrix when `return_gate=True`.
+    """
+    S = np.asarray(S, dtype=np.float64)
+    if S.ndim != 2 or S.shape[0] != S.shape[1]:
+        raise ValueError(f'S must be a square 2D matrix, got shape {S.shape}')
+    Ltot = S.shape[0]
+    chains = (Ltot,) if chains is None else _validate_chains(chains, Ltot)
+    K = len(chains)
+    if isinstance(min_sep, bool) or not isinstance(min_sep, (int, np.integer)) or int(min_sep) < 1:
+        raise ValueError(f'min_sep={min_sep!r}: expected a positive integer')
+    if pair_meff is not None:
+        pm_arr = np.asarray(pair_meff, dtype=np.float64)
+        if pm_arr.shape != (K, K):
+            raise ValueError(f'pair_meff must have shape ({K}, {K}), got {pm_arr.shape}')
+    else:
+        pm_arr = None
+    if clip is not None:
+        if len(clip) != 2 or float(clip[0]) > float(clip[1]):
+            raise ValueError(f'clip={clip!r}: expected (lo, hi) with lo <= hi')
+        lo, hi = float(clip[0]), float(clip[1])
+
+    sls = _chain_slices(chains)
+    Z = np.zeros((Ltot, Ltot), dtype=np.float64)
+    gate = np.zeros((K, K), dtype=np.float64)
+
+    for k, sl in enumerate(sls):
+        Lk = chains[k]
+        idx = np.arange(Lk)
+        sep = np.abs(idx[:, None] - idx[None, :])
+        Sk = S[sl, sl]
+        off = Sk[(sep >= int(min_sep)) & np.isfinite(Sk)]
+        mu = float(off.mean()) if off.size else 0.0
+        sd = float(off.std()) if off.size else 1.0
+        Zk = np.where(np.isfinite(Sk), (Sk - mu) / max(sd, 1e-6), 0.0)
+        np.fill_diagonal(Zk, 0.0)
+        Z[sl, sl] = Zk
+        gate[k, k] = 1.0
+
+    for a in range(K):
+        sa = sls[a]
+        for b in range(a + 1, K):
+            sb = sls[b]
+            Sab = S[sa, sb]
+            act = np.isfinite(Sab) & (Sab != 0.0)
+            n_act = int(act.sum())
+            pm = float(pm_arr[a, b]) if pm_arr is not None else None
+            if n_act < 16 or (pm is not None and pm < 2.0):
+                continue
+            vals = Sab[act]
+            mu = float(vals.mean())
+            sd = float(vals.std())
+            Z_raw = np.where(act, (Sab - mu) / max(sd, 1e-6), 0.0)
+            top3 = np.partition(Z_raw[act], -3)[-3:]
+            z_top3 = float(top3.mean())
+            tau0 = math.sqrt(2.0 * math.log(max(n_act, 2))) + 2.0
+            if pm is None:
+                g_dep = 1.0
+            elif float(meff_min) <= 2.0:
+                g_dep = 1.0 if pm >= float(meff_min) else 0.0
+            else:
+                g_dep = float(np.clip((pm - 2.0) / max(float(meff_min) - 2.0, 1e-6), 0.0, 1.0))
+            g_sig = float(np.clip((z_top3 - tau0) / max(float(null_margin), 1e-6), 0.0, 1.0)) if null_gate else 1.0
+            g = g_dep * g_sig
+            gate[a, b] = gate[b, a] = g
+            if g > 0.0:
+                Z_ab = g * Z_raw
+                if clip is not None:
+                    Z_ab = np.where(act, np.clip(Z_ab, lo, hi), 0.0)
+                Z[sa, sb] = Z_ab
+                Z[sb, sa] = Z_ab.T
+
+    np.fill_diagonal(Z, 0.0)
+    return (Z, gate) if return_gate else Z
 
 
 def _local_coverage_weights(Z, w_ov, quantile=0.75):
@@ -318,15 +504,13 @@ def _span_core_cpu(Z, w_ov, c, is_pc, coverage_quantile, use_apc, force_route=No
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ GPU
-def _span_gpu_programs(Lb, is_pc):
+def _make_tile_scores(Lb, is_pc):
     j = J.jax()
     jnp, lax = j.numpy, j.lax
-    Db = Lb * Q
     tile = min(_TILE, Lb)
     Lp = -(-Lb // tile) * tile
     nt = Lp // tile
     HI = lax.Precision.HIGHEST
-    n_sub = _SPAN_CHUNK // 256
 
     def _tile_scores(Zm_p, dP_p, k1, is_dir):
         nongap = lambda X: X.reshape(256, tile, Q)[:, :, :20].reshape(256, tile * 20)
@@ -353,6 +537,17 @@ def _span_gpu_programs(Lb, is_pc):
             return lax.fori_loop(ti, nt, inner, S)
 
         return lax.fori_loop(0, nt, outer, jnp.zeros((Lp, Lp), jnp.float32))
+
+    return _tile_scores, Lp
+
+
+def _span_gpu_programs(Lb, is_pc):
+    j = J.jax()
+    jnp, lax = j.numpy, j.lax
+    Db = Lb * Q
+    HI = lax.Precision.HIGHEST
+    n_sub = _SPAN_CHUNK // 256
+    _tile_scores, Lp = _make_tile_scores(Lb, is_pc)
 
     def stats_chunk(codes_b, mask_b, w_b):
         Ob = (codes_b < GAP).astype(jnp.float32)
@@ -606,10 +801,524 @@ def _span_run(Z, c, is_pc, threshold, min_ov, coverage_quantile, win_thresh, win
     return S_out, W_med, W_i
 
 
+# ---------------------------------------------------------------------------------------------------------------- Multichain Tier 2
+def _span_mask_chains(Z, sls):
+    mask = np.zeros(Z.shape, dtype=bool)
+    for sl in sls:
+        mask[:, sl] = _span_mask(Z[:, sl])
+    return mask
+
+
+def _local_cov_weights_chains(Z, w_ov, sls, quantile=0.75):
+    M, K = Z.shape[0], len(sls)
+    q_mk = np.zeros((M, K), dtype=np.float64)
+    for k, sl in enumerate(sls):
+        Zk = Z[:, sl]
+        present = (Zk < GAP).any(axis=1)
+        if present.any():
+            q_mk[present, k] = _local_coverage_weights(Zk[present], w_ov[present], quantile=quantile)
+    return q_mk
+
+
+def _superset_overlap_weights(Z, sls, threshold=0.8, min_ov=15, dev=None, w_raw=None):
+    """Superset-aware overlap_weights per chain-occupancy boolean pattern (supports arbitrary K)."""
+    M, K = Z.shape[0], len(sls)
+    pres = np.column_stack([(Z[:, sl] < GAP).any(axis=1) for sl in sls])
+    uniq_pats, pat_inv = np.unique(pres, axis=0, return_inverse=True)
+    if w_raw is not None:
+        return np.asarray(w_raw, dtype=np.float64), uniq_pats, pat_inv
+    w = np.zeros(M, dtype=np.float64)
+    for pi, pat in enumerate(uniq_pats):
+        if not pat.any():
+            continue
+        rows_p = np.flatnonzero(pat_inv == pi)
+        rows_sup = np.flatnonzero(pres[:, pat].all(axis=1))
+        cols = np.concatenate([np.arange(sls[k].start, sls[k].stop) for k in range(K) if pat[k]])
+        cnt_sup = overlap_counts(np.ascontiguousarray(Z[rows_sup][:, cols]), threshold=threshold, min_ov=min_ov, dev=dev)
+        pos_in_sup = np.searchsorted(rows_sup, rows_p)
+        w[rows_p] = 1.0 / cnt_sup[pos_in_sup].astype(np.float64)
+    return w, uniq_pats, pat_inv
+
+
+def _mc_chunk_w(Z_b, mask_b, w_ov_b, q_mk_b, sls):
+    n, L = Z_b.shape
+    w_col = np.zeros((n, L), dtype=np.float64)
+    w_occ = np.zeros((n, L), dtype=np.float64)
+    O_b = (Z_b < GAP)
+    for k, sl in enumerate(sls):
+        wk = (w_ov_b * q_mk_b[:, k])[:, None]
+        w_col[:, sl] = wk * mask_b[:, sl]
+        w_occ[:, sl] = wk * O_b[:, sl]
+    return w_col, np.sqrt(w_occ), np.sqrt(w_col)
+
+
+def _mc_gpu_programs(Lb, P_b, is_pc):
+    j = J.jax()
+    jnp, lax = j.numpy, j.lax
+    Db = Lb * Q
+    HI = lax.Precision.HIGHEST
+    n_sub = _SPAN_CHUNK // 256
+    _tile_scores, Lp = _make_tile_scores(Lb, is_pc)
+
+    def mc_stats_chunk(sw_occ_b, sw_col_b):
+        def sstep(acc, sub):
+            wo, wc = sub
+            return (acc[0] + jnp.matmul(wo.T, wo, precision=HI),
+                    acc[1] + jnp.matmul(wc.T, wc, precision=HI)), None
+
+        z0 = (jnp.zeros((Lb, Lb), jnp.float32), jnp.zeros((Lb, Lb), jnp.float32))
+        return lax.scan(sstep, z0, (sw_occ_b.reshape(n_sub, 256, Lb), sw_col_b.reshape(n_sub, 256, Lb)))[0]
+
+    def mc_gram_chunk(C_acc, codes_b, sw_b, f_b):
+        def gstep(C_a, sub):
+            cb, sb = sub
+            Xb = j.nn.one_hot(cb, Q, dtype=jnp.float32)
+            Rb = (sb[:, :, None] * (Xb - f_b[None, :, :])).reshape(256, Db)
+            return C_a + jnp.matmul(Rb.T, Rb, precision=HI), None
+
+        return lax.scan(gstep, C_acc, (codes_b.reshape(n_sub, 256, Lb), sw_b.reshape(n_sub, 256, Lb)))[0]
+
+    def mc_solve_direct(C_emp, lam_col, k1):
+        lam_vec = jnp.repeat(lam_col, Q)
+        C_reg = C_emp + jnp.diag(lam_vec)
+        Zm = j.scipy.linalg.solve_triangular(jnp.linalg.cholesky(C_reg), jnp.eye(Db, dtype=jnp.float32), lower=True)
+        dP = jnp.sum(Zm * Zm, axis=0)
+        Zm_p = jnp.pad(Zm, ((0, (-Db) % 256), (0, (Lp - Lb) * Q)))
+        dP_p = jnp.pad(dP, (0, (Lp - Lb) * Q), constant_values=1.0)
+        return _tile_scores(Zm_p, dP_p, k1, jnp.bool_(True))
+
+    def mc_solve_woodbury(codes_m, sw_m, pat_id, f_pats, lam_col, k1):
+        rows_m = codes_m.shape[0]
+        X = j.nn.one_hot(codes_m, Q, dtype=jnp.float32)
+        f_row = f_pats[0][None, :, :] if P_b == 1 else f_pats[pat_id]
+        R = (sw_m[:, :, None] * (X - f_row)).reshape(rows_m, Db)
+        lam_vec = jnp.repeat(lam_col, Q)
+        RA = R / lam_vec[None, :]
+        Gmat = jnp.matmul(RA, R.T, precision=HI) + jnp.eye(rows_m, dtype=jnp.float32)
+        Y = j.scipy.linalg.solve_triangular(jnp.linalg.cholesky(Gmat), RA, lower=True)
+        dP = (1.0 / lam_vec) - jnp.sum(Y * Y, axis=0)
+        Y_p = jnp.pad(Y, ((0, (-rows_m) % 256), (0, (Lp - Lb) * Q)))
+        dP_p = jnp.pad(dP, (0, (Lp - Lb) * Q), constant_values=1.0)
+        return _tile_scores(Y_p, dP_p, k1, jnp.bool_(False))
+
+    return mc_stats_chunk, mc_gram_chunk, mc_solve_direct, mc_solve_woodbury
+
+
+def _paired_prepare(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile, dev, use_gpu_stats):
+    """Compute per-chain span masks, coverage weights, W_ij, C_span, lam_L, sc_act, and per-pattern means f_pats."""
+    M, L = Z_p.shape
+    mask_np = _span_mask_chains(Z_p, sls)
+    q_mk = _local_cov_weights_chains(Z_p, w_ov, sls, quantile=coverage_quantile)
+
+    if use_gpu_stats:
+        j = J.jax()
+        Lb = J.lbucket(L)
+        f32 = np.float32
+        put = lambda a: j.device_put(a, dev)
+        mc_stats_chunk, _, _, _ = _mc_gpu_programs(Lb, 1, True)
+        e_st = J.aot(('mc_st', Lb), mc_stats_chunk,
+                     [((_SPAN_CHUNK, Lb), f32), ((_SPAN_CHUNK, Lb), f32)], dev)
+        Wij_acc = Ws_acc = None
+        for s0 in range(0, M, _SPAN_CHUNK):
+            s1 = min(M, s0 + _SPAN_CHUNK)
+            n = s1 - s0
+            _, sw_o, sw_c = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
+            ob = np.zeros((_SPAN_CHUNK, Lb), f32)
+            ob[:n, :L] = sw_o.astype(f32)
+            cb = np.zeros((_SPAN_CHUNK, Lb), f32)
+            cb[:n, :L] = sw_c.astype(f32)
+            wij, wsij = e_st(put(ob), put(cb))
+            Wij_acc = wij if Wij_acc is None else Wij_acc + wij
+            Ws_acc = wsij if Ws_acc is None else Ws_acc + wsij
+        W_ij = np.asarray(Wij_acc, dtype=np.float64)[:L, :L]
+        W_span_ij = np.asarray(Ws_acc, dtype=np.float64)[:L, :L]
+    else:
+        W_ij = np.zeros((L, L), dtype=np.float64)
+        W_span_ij = np.zeros((L, L), dtype=np.float64)
+        for s0 in range(0, M, _SPAN_CHUNK):
+            s1 = min(M, s0 + _SPAN_CHUNK)
+            _, sw_o, sw_c = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
+            sw_o32 = sw_o.astype(np.float32)
+            sw_c32 = sw_c.astype(np.float32)
+            W_ij += (sw_o32.T @ sw_o32).astype(np.float64)
+            W_span_ij += (sw_c32.T @ sw_c32).astype(np.float64)
+
+    W_i = np.diag(W_ij).copy()
+    active = W_i > 0.0
+    W_span = np.where(active, np.diag(W_span_ij), 0.0)
+    W_span_eff = np.where(np.outer(active, active), W_span_ij, 0.0)
+    C_span = W_span_eff / np.sqrt(np.maximum(np.outer(W_span, W_span), 1e-12))
+    np.fill_diagonal(C_span, 0.0)
+
+    W_dom = np.zeros(L, dtype=np.float64)
+    for k, sl in enumerate(sls):
+        Wsk = W_span[sl]
+        act_k = active[sl]
+        invD = np.zeros(chains[k], dtype=np.float64)
+        for s0 in range(0, M, _SPAN_CHUNK):
+            s1 = min(M, s0 + _SPAN_CHUNK)
+            mk = (mask_np[s0:s1, sl] & act_k[None, :]).astype(np.float64)
+            wk = w_ov[s0:s1] * q_mk[s0:s1, k]
+            sl_m = mk.sum(axis=1)
+            Dm = (mk @ Wsk) / np.maximum(sl_m, 1.0)
+            invD += np.where(sl_m > 0.5, wk / np.maximum(Dm, 1e-12), 0.0) @ mk
+        W_dom[sl] = np.where(Wsk > 0.0, np.maximum(Wsk, Wsk / np.maximum(invD, 1e-12)), 0.0)
+
+    lam_L = np.where(active, np.maximum(c / np.sqrt(np.maximum(W_i, 1.0)), 1e-4), 1.0)
+    sc_L = np.where(active & (W_span > 0.0), 1.0 / np.sqrt(np.maximum(W_dom, 1e-12)), 0.0)
+    sc_act = np.where(active, sc_L, 0.0)
+
+    n_pats = len(uniq_pats)
+    f_pats = np.zeros((n_pats, L, Q), dtype=np.float64)
+    col_ar = np.arange(L)
+    for pi, pat in enumerate(uniq_pats):
+        if not pat.any():
+            continue
+        rp = np.flatnonzero(pat_inv == pi)
+        Wsp = np.zeros(L, dtype=np.float64)
+        frp = np.zeros((L, Q), dtype=np.float64)
+        for s0 in range(0, len(rp), _SPAN_CHUNK):
+            idx = rp[s0:min(len(rp), s0 + _SPAN_CHUNK)]
+            Zb = Z_p[idx].astype(np.int64)
+            wc, _, _ = _mc_chunk_w(Z_p[idx], mask_np[idx], w_ov[idx], q_mk[idx], sls)
+            Wsp += wc.sum(axis=0)
+            np.add.at(frp, (np.broadcast_to(col_ar, Zb.shape), Zb), wc)
+        f_pats[pi] = np.where(Wsp[:, None] > 1e-12, frp / np.maximum(Wsp[:, None], 1e-12), 0.0)
+
+    return dict(
+        mask_np=mask_np, q_mk=q_mk, W_ij=W_ij, W_i=W_i, active=active,
+        C_span=C_span, lam_L=lam_L, sc_act=sc_act, f_pats=f_pats,
+    )
+
+
+def _paired_postprocess(S_raw, C_span, chains, sls, use_apc, active_pairs=None):
+    """Apply Tukey `apc_rect` on off-diagonal inter-chain blocks (or mask C_span > 1e-6 when use_apc=False)."""
+    S_out = np.zeros_like(S_raw, dtype=np.float64)
+    K = len(chains)
+    for a in range(K):
+        sa = sls[a]
+        for b in range(a + 1, K):
+            if active_pairs is not None and not active_pairs[a, b]:
+                continue
+            sb = sls[b]
+            blk = apc_rect(S_raw[sa, sb], C_span[sa, sb]) if use_apc else np.where(C_span[sa, sb] > 1e-6, S_raw[sa, sb], 0.0)
+            S_out[sa, sb] = blk
+            S_out[sb, sa] = blk.T
+    return S_out
+
+
+def _paired_core_cpu(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, is_pc, coverage_quantile, use_apc,
+                     force_route=None, active_pairs=None, prep=None):
+    from scipy.linalg import blas, lapack
+
+    M, L = Z_p.shape
+    D = L * Q
+    p = prep if prep is not None else _paired_prepare(
+        Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile, None, use_gpu_stats=False,
+    )
+    if int(p['active'].sum()) < 2:
+        return np.zeros((L, L), dtype=np.float64), p['W_ij']
+
+    mask_np, q_mk = p['mask_np'], p['q_mk']
+    sc_act = p['sc_act']
+    f32_pats = p['f_pats'].astype(np.float32)
+    lam_vec = np.repeat(p['lam_L'], Q).astype(np.float32)
+    route = _span_route(M, L, 0, force_route=force_route)
+
+    if route == 'woodbury':
+        R = np.empty((M, D), dtype=np.float32)
+        single_pat = (len(uniq_pats) == 1)
+        for s0 in range(0, M, _SPAN_CHUNK):
+            s1 = min(M, s0 + _SPAN_CHUNK)
+            Zb = Z_p[s0:s1].astype(np.int64)
+            _, _, sw_col = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
+            sw = (sw_col * sc_act[None, :]).astype(np.float32)
+            fp_b = f32_pats[0][None, :, :] if single_pat else f32_pats[pat_inv[s0:s1]]
+            Rb = (-sw[:, :, None] * fp_b).reshape(s1 - s0, D)
+            rr, cc = np.nonzero(sw > 0.0)
+            Rb[rr, cc * Q + Zb[rr, cc]] += sw[rr, cc]
+            R[s0:s1] = Rb
+        RA = R / lam_vec[None, :]
+        Gmat = blas.sgemm(1.0, RA, R, trans_b=1)
+        del R
+        Gmat[np.diag_indices_from(Gmat)] += 1.0
+        Lc, info = lapack.spotrf(Gmat, lower=1, overwrite_a=1)
+        if info:
+            raise np.linalg.LinAlgError(f'span_dca multichain woodbury spotrf info={info}')
+        Y = blas.strsm(1.0, Lc, RA, lower=1, overwrite_b=1)
+        del RA
+        dP = (1.0 / lam_vec) - np.sum(Y * Y, axis=0)
+        S_raw = _tiled_woodbury_norms_span(Y, dP, L, is_pc)
+    else:
+        C = np.zeros((D, D), dtype=np.float32)
+        for pi, pat in enumerate(uniq_pats):
+            if not pat.any():
+                continue
+            rp = np.flatnonzero(pat_inv == pi)
+            fp = f32_pats[pi]
+            for s0 in range(0, len(rp), _SPAN_CHUNK):
+                idx = rp[s0:min(len(rp), s0 + _SPAN_CHUNK)]
+                Zb = Z_p[idx].astype(np.int64)
+                _, _, sw_col = _mc_chunk_w(Z_p[idx], mask_np[idx], w_ov[idx], q_mk[idx], sls)
+                sw = (sw_col * sc_act[None, :]).astype(np.float32)
+                Rb = (-sw[:, :, None] * fp[None, :, :]).reshape(len(idx), D)
+                rr, cc = np.nonzero(sw > 0.0)
+                Rb[rr, cc * Q + Zb[rr, cc]] += sw[rr, cc]
+                C = blas.ssyrk(1.0, Rb.T, trans=0, lower=0, beta=1.0, c=C, overwrite_c=1)
+        C[np.diag_indices_from(C)] += lam_vec
+        cf, info = lapack.spotrf(C, lower=0, overwrite_a=1)
+        if info:
+            raise np.linalg.LinAlgError(f'span_dca multichain direct spotrf info={info}')
+        T, info = lapack.spotri(cf, lower=0, overwrite_c=1)
+        if info:
+            raise np.linalg.LinAlgError(f'span_dca multichain direct spotri info={info}')
+        dP = np.diag(T).copy()
+        S_raw = _direct_norms_cpu_span(T, dP, L, is_pc)
+
+    return _paired_postprocess(S_raw, p['C_span'], chains, sls, use_apc, active_pairs=active_pairs), p['W_ij']
+
+
+def _paired_core_jax(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, is_pc, coverage_quantile, dev, use_apc,
+                     force_route=None, active_pairs=None):
+    j = J.jax()
+    M, L = Z_p.shape
+    Lb = J.lbucket(L)
+    Db = Lb * Q
+    f32, i32 = np.float32, np.int32
+    put = lambda a: j.device_put(a, dev)
+
+    p = _paired_prepare(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile, dev, use_gpu_stats=True)
+    if int(p['active'].sum()) < 2:
+        return np.zeros((L, L), dtype=np.float64), p['W_ij']
+
+    mask_np, q_mk = p['mask_np'], p['q_mk']
+    sc_act = p['sc_act']
+    lam_pad = np.ones(Lb, f32)
+    lam_pad[:L] = p['lam_L'].astype(f32)
+    n_pats = len(uniq_pats)
+    P_b = 1 if n_pats <= 1 else (1 << (n_pats - 1).bit_length())
+    _, mc_gram_chunk, mc_solve_direct, mc_solve_woodbury = _mc_gpu_programs(Lb, P_b, is_pc)
+
+    route = _span_route(M, L, 0, force_route=force_route)
+    if route == 'direct':
+        e_gr = J.aot(('mc_gr', Lb), mc_gram_chunk,
+                     [((Db, Db), f32), ((_SPAN_CHUNK, Lb), i32), ((_SPAN_CHUNK, Lb), f32), ((Lb, Q), f32)], dev)
+        e_sv = J.aot(('mc_sd', Lb, int(is_pc)), mc_solve_direct,
+                     [((Db, Db), f32), ((Lb,), f32), ((), i32)], dev)
+        C_emp = put(np.zeros((Db, Db), f32))
+        for pi, pat in enumerate(uniq_pats):
+            if not pat.any():
+                continue
+            rp = np.flatnonzero(pat_inv == pi)
+            f_pad = np.zeros((Lb, Q), f32)
+            f_pad[:L] = p['f_pats'][pi].astype(f32)
+            f_d = put(f_pad)
+            for s0 in range(0, len(rp), _SPAN_CHUNK):
+                idx = rp[s0:min(len(rp), s0 + _SPAN_CHUNK)]
+                n = len(idx)
+                _, _, sw_col = _mc_chunk_w(Z_p[idx], mask_np[idx], w_ov[idx], q_mk[idx], sls)
+                cb = np.full((_SPAN_CHUNK, Lb), Q, i32)
+                cb[:n, :L] = Z_p[idx]
+                swb = np.zeros((_SPAN_CHUNK, Lb), f32)
+                swb[:n, :L] = (sw_col * sc_act[None, :]).astype(f32)
+                C_emp = e_gr(C_emp, put(cb), put(swb), f_d)
+        k1 = -(-(L * Q) // 256)
+        S_d = e_sv(C_emp, put(lam_pad), put(i32(k1)))
+    else:
+        rows_m = J.rbucket(M)
+        e_wb = J.aot(('mc_sw', Lb, rows_m, P_b, int(is_pc)), mc_solve_woodbury,
+                     [((rows_m, Lb), i32), ((rows_m, Lb), f32), ((rows_m,), i32),
+                      ((P_b, Lb, Q), f32), ((Lb,), f32), ((), i32)], dev)
+        cm = np.full((rows_m, Lb), Q, i32)
+        cm[:M, :L] = Z_p
+        swm = np.zeros((rows_m, Lb), f32)
+        for s0 in range(0, M, _SPAN_CHUNK):
+            s1 = min(M, s0 + _SPAN_CHUNK)
+            _, _, sw_col = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
+            swm[s0:s1, :L] = (sw_col * sc_act[None, :]).astype(f32)
+        pid = np.zeros(rows_m, i32)
+        pid[:M] = pat_inv.astype(i32)
+        fp_pad = np.zeros((P_b, Lb, Q), f32)
+        fp_pad[:n_pats, :L, :] = p['f_pats'].astype(f32)
+        k1 = -(-M // 256)
+        S_d = e_wb(put(cm), put(swm), put(pid), put(fp_pad), put(lam_pad), put(i32(k1)))
+
+    S_raw = np.asarray(S_d, dtype=np.float64)[:L, :L]
+    S_raw = np.triu(S_raw, 1)
+    S_raw = S_raw + S_raw.T
+    return _paired_postprocess(S_raw, p['C_span'], chains, sls, use_apc, active_pairs=active_pairs), p['W_ij']
+
+
+def _is_oom(exc):
+    msg = str(exc)
+    return 'RESOURCE_EXHAUSTED' in msg or 'out of memory' in msg.lower()
+
+
+def _paired_core(Z_p, chains, w_raw, c, is_pc, threshold, min_ov, coverage_quantile, dev, use_apc,
+                 force_route=None, active_pairs=None, raise_on_gpu_oom=False):
+    M, L = Z_p.shape
+    sls = _chain_slices(chains)
+    w_ov, uniq_pats, pat_inv = _superset_overlap_weights(
+        Z_p, sls, threshold=threshold, min_ov=min_ov, dev=dev, w_raw=w_raw,
+    )
+    res = None
+    if dev.platform != 'cpu':
+        try:
+            res = _paired_core_jax(
+                Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, is_pc, coverage_quantile, dev, use_apc,
+                force_route=force_route, active_pairs=active_pairs,
+            )
+        except Exception as e:
+            if not _is_oom(e):
+                raise
+            if raise_on_gpu_oom:
+                raise
+            print(f'jdca: the paired span_dca map (M={M}, L={L}) does not fit in GPU memory; computing it on the CPU',
+                  file=sys.stderr, flush=True)
+    if res is None:
+        res = _paired_core_cpu(
+            Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, is_pc, coverage_quantile, use_apc,
+            force_route=force_route, active_pairs=active_pairs,
+        )
+    if not np.isfinite(res[0]).all():
+        raise np.linalg.LinAlgError('non-finite multichain span_dca scores')
+    return res
+
+
+def _span_multichain(Z, chains, c, is_pc, threshold, min_ov, coverage_quantile, win_thresh, win_half,
+                     comp_thresh, comp_min_L, dev, use_apc, w_raw=None, force_route=None):
+    """2-Tier Anderson-MLE multichain span_dca: Tier-1 per-chain intra + Tier-2 co-presence component paired core."""
+    Ltot = Z.shape[1]
+    sls = _chain_slices(chains)
+    K = len(chains)
+    pres = np.column_stack([(Z[:, sl] < GAP).any(axis=1) for sl in sls])
+
+    # Tier 1: Intra-chain blocks via exact single-chain _span_run on all rows covering chain k
+    S_out = np.zeros((Ltot, Ltot), dtype=np.float64)
+    W_intra = np.zeros(Ltot, dtype=np.float64)
+    pair_meff = np.zeros((K, K), dtype=np.float64)
+    for k, sl in enumerate(sls):
+        rk = np.flatnonzero(pres[:, k])
+        if len(rk) < 2:
+            W_intra[sl] = float(len(rk))
+            pair_meff[k, k] = float(len(rk))
+            continue
+        wk = None if w_raw is None else w_raw[rk]
+        Sk, Wmk, Wk = _span_run(
+            np.ascontiguousarray(Z[rk, sl]), c, is_pc, threshold, min_ov, coverage_quantile,
+            win_thresh, win_half, comp_thresh, comp_min_L, dev, use_apc, w_raw=wk, force_route=force_route,
+        )
+        S_out[sl, sl] = Sk
+        W_intra[sl] = Wk
+        pair_meff[k, k] = float(Wmk)
+
+    # Tier 2: Connected components of chain co-presence graph (edge iff >= 2 co-present rows)
+    co_cnt = pres.astype(np.int32).T @ pres.astype(np.int32)
+    comps = [comp.tolist() for comp in _connected_components(co_cnt >= 2) if len(comp) >= 2]
+
+    def _solve_pair(ka, kb):
+        idx_ab = np.flatnonzero(pres[:, ka] & pres[:, kb])
+        if len(idx_ab) < 2:
+            return
+        La, Lb = chains[ka], chains[kb]
+        cols_ab = np.concatenate([np.arange(sls[ka].start, sls[ka].stop), np.arange(sls[kb].start, sls[kb].stop)])
+        Zab = np.ascontiguousarray(Z[idx_ab][:, cols_ab])
+        wab = None if w_raw is None else w_raw[idx_ab]
+        Sp, Wij_p = _paired_core(
+            Zab, (La, Lb), wab, c, is_pc, threshold, min_ov, coverage_quantile, dev, use_apc,
+            force_route=force_route,
+        )
+        blk = Sp[:La, La:]
+        S_out[sls[ka], sls[kb]] = blk
+        S_out[sls[kb], sls[ka]] = blk.T
+        wab_m = Wij_p[:La, La:]
+        pos_ab = wab_m[wab_m > 0.0]
+        pm = float(np.median(pos_ab)) if len(pos_ab) else 0.0
+        pair_meff[ka, kb] = pair_meff[kb, ka] = pm
+
+    for comp in comps:
+        if len(comp) == 2:
+            _solve_pair(comp[0], comp[1])
+            continue
+        idx_p = np.flatnonzero(pres[:, comp].sum(axis=1) >= 2)
+        if len(idx_p) < 2:
+            continue
+        c_chains = tuple(chains[k] for k in comp)
+        L_comp = sum(c_chains)
+        # Never 1D-window across chains; only fall back to pairwise 2-chain solves when a K >= 3 Direct solve exceeds win_thresh or OOMs
+        use_pairwise = (L_comp > win_thresh and _span_route(len(idx_p), L_comp, 0, force_route=force_route) == 'direct')
+        if not use_pairwise:
+            c_cols = np.concatenate([np.arange(sls[k].start, sls[k].stop) for k in comp])
+            Zp = np.ascontiguousarray(Z[idx_p][:, c_cols])
+            wp = None if w_raw is None else w_raw[idx_p]
+            ap_mask = co_cnt[np.ix_(comp, comp)] >= 2
+            try:
+                Sp, Wij_p = _paired_core(
+                    Zp, c_chains, wp, c, is_pc, threshold, min_ov, coverage_quantile, dev, use_apc,
+                    force_route=force_route, active_pairs=ap_mask, raise_on_gpu_oom=(dev.platform != 'cpu'),
+                )
+            except Exception as e:
+                if not _is_oom(e):
+                    raise
+                print(f'jdca: the {len(comp)}-chain paired span_dca map (M={len(idx_p)}, L={L_comp}) does not fit in GPU memory; '
+                      'falling back to pairwise 2-chain solves', file=sys.stderr, flush=True)
+                use_pairwise = True
+            else:
+                c_sls = _chain_slices(c_chains)
+                for a in range(len(comp)):
+                    ka = comp[a]
+                    for b in range(a + 1, len(comp)):
+                        kb = comp[b]
+                        if co_cnt[ka, kb] < 2:
+                            continue
+                        blk = Sp[c_sls[a], c_sls[b]]
+                        S_out[sls[ka], sls[kb]] = blk
+                        S_out[sls[kb], sls[ka]] = blk.T
+                        wab_m = Wij_p[c_sls[a], c_sls[b]]
+                        pos_ab = wab_m[wab_m > 0.0]
+                        pm = float(np.median(pos_ab)) if len(pos_ab) else 0.0
+                        pair_meff[ka, kb] = pair_meff[kb, ka] = pm
+        if use_pairwise:
+            for a in range(len(comp)):
+                ka = comp[a]
+                for b in range(a + 1, len(comp)):
+                    kb = comp[b]
+                    if co_cnt[ka, kb] >= 2:
+                        _solve_pair(ka, kb)
+
+    np.fill_diagonal(S_out, 0.0)
+    pos = W_intra[W_intra >= 1.0]
+    W_med = float(np.median(pos)) if len(pos) else 1.0
+    return S_out, W_med, W_intra, pair_meff
+
+
+def _resolve_chains(L, chains, chains_from_header, header_chains=None, source=None):
+    """Resolve effective multichain lengths from explicit `chains` and optional ColabFold `header_chains`."""
+    if chains is not None:
+        resolved = _validate_chains(chains, L)
+        if chains_from_header and header_chains is not None and len(header_chains) >= 2:
+            where = f' in {source}' if source is not None else ''
+            warnings.warn(
+                f'explicit chains={resolved} overrides header chains={header_chains}{where} '
+                '(pass chains_from_header=False to silence)',
+                UserWarning, stacklevel=3,
+            )
+        return resolved
+    if chains_from_header and header_chains is not None and len(header_chains) >= 2:
+        if sum(header_chains) != L:
+            where = f'{source}: ' if source is not None else ''
+            raise ValueError(
+                f'{where}header chains={header_chains} sum to {sum(header_chains)}, expected L={L} '
+                '(pass chains_from_header=False to ignore)'
+            )
+        return header_chains
+    return None
+
+
 def span_dca(alignment, prior='auto', score='pc', threshold=0.8, min_ov=15, coverage_quantile=0.75,
              max_gap_fraction=None, win_thresh=1200, win_half=500, comp_thresh=0.005, comp_min_L=800,
-             device='auto', use_apc=True, w_raw=None, force_route=None):
-    """Span-masked 21-state Perron-Frobenius mixture-prior ridge DCA with CLT-scaled APC (`apc_sqrt`).
+             chains=None, chains_from_header=True, device='auto', use_apc=True, w_raw=None, force_route=None):
+    """Span-masked 21-state Perron-Frobenius mixture-prior ridge DCA with CLT-scaled APC (`apc_sqrt`) and multichain support.
 
     alignment: FASTA/A3M path or (M, L) int8 code matrix (0..19 = AA, 20 = gap).
     prior: 'auto' / 'sqrt20' (default: sqrt(20)/sqrt(W_i), 20-AA DOF), 'ln21' (ln(21)/sqrt(W_i), 21-state entropy),
@@ -617,9 +1326,16 @@ def span_dca(alignment, prior='auto', score='pc', threshold=0.8, min_ov=15, cove
     score: 'pc' (partial correlations of 20x20 non-gap block, default) or 'fn' (zero-sum-gauged Frobenius norm).
     threshold, min_ov: overlap_weights parameters (gaps never match gaps).
     coverage_quantile: per-column sequence-length quantile (default 0.75) for local domain-coverage weighting q_m.
-    win_thresh, win_half, comp_thresh, comp_min_L: long-protein connected-component split and overlapping window settings.
+    win_thresh, win_half, comp_thresh, comp_min_L: long-protein connected-component split and overlapping window settings
+      (applied intra-chain; paired multichain components are never 1D-windowed across chain boundaries).
+    chains: None (default) or sequence of positive integers (L_1, ..., L_K) summing to L for 2-Tier multichain span_dca
+      (exact single-chain intra blocks + zero-mean-mode paired inter blocks with Tukey L1 median-polish `apc_rect`).
+    chains_from_header: if True (default) and `alignment` is a file starting with a ColabFold `#L1,L2,...[\\tC1,C2,...]`
+      header (`len >= 2`), automatically use those chain lengths when `chains=None`; warns if explicit `chains` overrides
+      a multichain header (pass `chains_from_header=False` to ignore the header or silence the warning).
     device: 'auto', 'server', 'gpu', or 'cpu'.
-    Returns IndepDCA(scores (L, L) float64, meff float [median W_i], theta float [1 - threshold], col_meff (L,) float64 [W_i]).
+    Returns SpanDCA(scores (L, L) float64, meff float [median W_i], theta float [1 - threshold], col_meff (L,) float64 [W_i])
+      — a 4-tuple compatible with IndepDCA, plus `.pair_meff` ((K, K) float64 effective depth matrix when chains are used, else None).
     """
     c = resolve_span_prior(prior)
     if score not in ('pc', 'fn'):
@@ -632,6 +1348,8 @@ def span_dca(alignment, prior='auto', score='pc', threshold=0.8, min_ov=15, cove
         raise ValueError(f'coverage_quantile={coverage_quantile!r}: expected in (0, 1]')
     if force_route not in (None, 'woodbury', 'direct'):
         raise ValueError(f"force_route={force_route!r}: expected None, 'woodbury' or 'direct'")
+    if not isinstance(chains_from_header, bool):
+        raise ValueError(f'chains_from_header={chains_from_header!r}: expected a bool')
     if max_gap_fraction is not None:
         if not is_path(alignment):
             raise ValueError('max_gap_fraction applies when reading a file; a matrix is used as given (filter it with '
@@ -643,29 +1361,47 @@ def span_dca(alignment, prior='auto', score='pc', threshold=0.8, min_ov=15, cove
     if isinstance(win_thresh, bool) or not isinstance(win_thresh, (int, np.integer)) or int(win_thresh) < 2:
         raise ValueError(f'win_thresh={win_thresh!r}: expected an integer >= 2')
 
+    header_chains = read_chains(alignment) if is_path(alignment) else None
     mgf = 1.0 if max_gap_fraction is None else float(max_gap_fraction)
     Z = as_codes(alignment, mgf)
+    resolved_chains = _resolve_chains(
+        Z.shape[1], chains, chains_from_header, header_chains=header_chains,
+        source=alignment if is_path(alignment) else None,
+    )
+
     if w_raw is not None:
         w_arr = np.asarray(w_raw, dtype=np.float64)
         if w_arr.ndim != 1 or len(w_arr) != Z.shape[0]:
             raise ValueError(f'w_raw must have shape ({Z.shape[0]},), got {w_arr.shape}')
         w_raw = w_arr
+
     if device in ('auto', 'server'):
         from . import server
         out = server.request(
             'span_dca', Z,
             dict(prior=prior, score=score, threshold=threshold, min_ov=min_ov, coverage_quantile=coverage_quantile,
                  win_thresh=win_thresh, win_half=win_half, comp_thresh=comp_thresh, comp_min_L=comp_min_L,
-                 use_apc=use_apc, w_raw=w_raw, force_route=force_route),
+                 chains=resolved_chains, chains_from_header=False, use_apc=use_apc, w_raw=w_raw, force_route=force_route),
             required=device == 'server',
         )
         if out is not None:
-            return IndepDCA(*out)
+            return SpanDCA(*out)
         device = 'auto'
+
     dev = J.device(device)
-    S, W_med, W_i = _span_run(
-        Z, c, score == 'pc', float(threshold), float(min_ov), float(coverage_quantile),
+    theta = round(1.0 - float(threshold), 12)
+    if resolved_chains is None or len(resolved_chains) == 1:
+        S, W_med, W_i = _span_run(
+            Z, c, score == 'pc', float(threshold), float(min_ov), float(coverage_quantile),
+            int(win_thresh), int(win_half), float(comp_thresh), int(comp_min_L),
+            dev, bool(use_apc), w_raw=w_raw, force_route=force_route,
+        )
+        pm = None if resolved_chains is None else np.array([[W_med]], dtype=np.float64)
+        return SpanDCA(S, W_med, theta, W_i, pm)
+
+    S, W_med, W_i, pair_meff = _span_multichain(
+        Z, resolved_chains, c, score == 'pc', float(threshold), float(min_ov), float(coverage_quantile),
         int(win_thresh), int(win_half), float(comp_thresh), int(comp_min_L),
         dev, bool(use_apc), w_raw=w_raw, force_route=force_route,
     )
-    return IndepDCA(S, W_med, round(1.0 - float(threshold), 12), W_i)
+    return SpanDCA(S, W_med, theta, W_i, pair_meff)
