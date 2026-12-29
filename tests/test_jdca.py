@@ -13,7 +13,8 @@ import pytest
 
 import jdca
 from jdca import _jax as J
-from reference import gaussdca_reference, humphreys_apc, humphreys_reference, ridge_reference, windowed_reference
+from reference import (gaussdca_reference, humphreys_apc, humphreys_reference, indep_gaussdca_reference,
+                       overlap_weights_reference, ridge_reference, span_dca_reference, windowed_reference)
 
 DEVICES = ['cpu'] + (['gpu'] if J.device('auto').platform == 'gpu' else [])
 TOL = 2e-5                        # measured float32 error: ~1e-7 to ~1e-6 relative
@@ -275,7 +276,12 @@ def test_cli(tmp_path):
     assert np.allclose(rows[:, 2], s, rtol=1e-6)
     for opts, call in ((['--method', 'humphreys'], lambda: jdca.humphreys_dca(aln, device='cpu')),
                        (['--method', 'ridge'], lambda: jdca.ridge_dca(aln, device='cpu')),
+                       (['--method', 'span'], lambda: jdca.span_dca(aln, device='cpu')),
+                       (['--method', 'span', '--prior', 'ln21', '--score', 'fn'],
+                        lambda: jdca.span_dca(aln, prior='ln21', score='fn', device='cpu')),
                        (['--mode', 'adaptive'], lambda: jdca.gaussdca(aln, mode='adaptive', device='cpu')),
+                       (['--mode', 'indep'], lambda: jdca.gaussdca(aln, mode='indep', device='cpu')),
+                       (['--mode', 'span'], lambda: jdca.gaussdca(aln, mode='span', device='cpu')),
                        (['--window', '10'], lambda: jdca.gaussdca(aln, window=10, device='cpu'))):
         assert main([str(aln), '-o', str(out), '--device', 'cpu'] + opts) == 0
         rows = np.loadtxt(out)
@@ -291,8 +297,9 @@ def test_server():
     d = tempfile.mkdtemp()                                        # mode 0700
     # No preallocation for the client either: by default it takes what this process leaves of the GPU, and a server that has to
     # compile a program (an empty cache) then runs out of memory.
+    pp = [root, os.path.join(root, 'tests')] + ([os.environ['PYTHONPATH']] if os.environ.get('PYTHONPATH') else [])
     env = dict(os.environ, JDCA_SOCKET=os.path.join(d, 'server.sock'),
-               PYTHONPATH=os.pathsep.join([root, os.path.join(root, 'tests')]), XLA_PYTHON_CLIENT_PREALLOCATE='false')
+               PYTHONPATH=os.pathsep.join(pp), XLA_PYTHON_CLIENT_PREALLOCATE='false')
     srv = subprocess.Popen([sys.executable, '-m', 'jdca.server', 'start', '--foreground'], env=env, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
     try:
@@ -311,7 +318,10 @@ def test_server():
                 'assert all(np.array_equal(a, b) for a, b in zip(got, local)), "server != local"\n'
                 'Z = Zs[5]\n'
                 'for f in (lambda d: jdca.ridge_dca(Z, device=d), lambda d: jdca.humphreys_dca(Z, device=d),\n'
-                '          lambda d: jdca.gaussdca(Z, mode="adaptive", window=8, device=d)):\n'
+                '          lambda d: jdca.gaussdca(Z, mode="adaptive", window=8, device=d),\n'
+                '          lambda d: jdca.indep_gaussdca(Z, device=d),\n'
+                '          lambda d: jdca.span_dca(Z, device=d),\n'
+                '          lambda d: jdca.span_dca(Z, prior="ln21", device=d)):\n'
                 '    assert np.array_equal(f("server").scores, f("gpu").scores, equal_nan=True), "server != local"\n'
                 'try:\n'
                 '    jdca.server.request("gaussdca", Z, dict(mode="bogus"), required=True)\n'
@@ -328,3 +338,254 @@ def test_server():
         srv.wait(timeout=60)
         shutil.rmtree(d, ignore_errors=True)
     assert stop.stdout.strip() == 'stopped'                       # `stop` returns once the server has exited: a restart can follow
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_overlap_weights_multidomain(device):
+    """Overlap weights on a multi-domain chimera with huge |g_a - g_b| (where gap-count pruning would fail) and short fragments."""
+    rng = np.random.default_rng(42)
+    L = 120
+    # Full-length query + 150 domain-A homologs (cols 0..49) + 150 domain-B homologs (cols 70..119) + 20 full-length + 10 tiny fragments
+    Z = np.full((331, L), 20, dtype=np.int8)
+    q_seq = rng.integers(0, 20, size=L, dtype=np.int8)
+    Z[0] = q_seq
+    # Domain-A homologs closely matching query (so |g_a - g_b| = 70 vs query, yet ov = 50 >= 0.5*min(50, 120) and 100% match!)
+    Z[1:151, :50] = q_seq[:50]
+    mut_a = rng.random((150, 50)) < 0.15
+    Z[1:151, :50][mut_a] = rng.integers(0, 20, mut_a.sum(), dtype=np.int8)
+    # Domain-B homologs
+    Z[151:301, 70:] = q_seq[70:]
+    mut_b = rng.random((150, 50)) < 0.20
+    Z[151:301, 70:][mut_b] = rng.integers(0, 20, mut_b.sum(), dtype=np.int8)
+    # Full-length homologs
+    Z[301:321] = q_seq
+    mut_f = rng.random((20, L)) < 0.15
+    Z[301:321][mut_f] = rng.integers(0, 20, mut_f.sum(), dtype=np.int8)
+    # Tiny fragments (< min_ov = 15): must receive count clamped to 1 (weight 1.0)
+    Z[321:, :8] = q_seq[:8]
+
+    dev = J.device(device)
+    w_ref, meff_ref = overlap_weights_reference(Z, threshold=0.8, min_ov=15)
+    w_got, meff_got = jdca.overlap_weights(Z, threshold=0.8, min_ov=15, dev=dev)
+    assert np.max(np.abs(w_got - w_ref)) < 1e-12
+    assert meff_got == pytest.approx(meff_ref, rel=1e-12)
+    assert np.all(w_got[321:] == 1.0)
+    # Query must see both full-length AND matching single-domain homologs despite |g_a - g_b| = 70
+    assert w_got[0] < 1.0 / 25.0
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('M,L,force_route', [
+    (60, 40, 'woodbury'),
+    (60, 40, 'direct'),
+    (900, 30, 'woodbury'),
+    (900, 30, 'direct'),
+])
+def test_indep_gaussdca_vs_float64_ref(device, M, L, force_route):
+    """indep_gaussdca (both Woodbury and Direct) against direct float64 dense inverse."""
+    Z = synthetic(M, L, seed=17, gap=0.35)
+    S_ref, m_ref, wi_ref = indep_gaussdca_reference(Z)
+    r = jdca.indep_gaussdca(Z, device=device, force_route=force_route)
+    assert len(r) == 4
+    assert r.theta == pytest.approx(0.2, rel=1e-12)
+    assert r.meff == pytest.approx(m_ref, rel=1e-5)
+    assert np.max(np.abs(r.col_meff - wi_ref)) / max(wi_ref.max(), 1.0) < 1e-5
+    assert np.max(np.abs(r.scores - S_ref)) < 1e-4
+    # gaussdca(..., mode='indep') preserves 3-tuple unpacking and matches indep_gaussdca
+    if force_route == ('woodbury' if M < L * 20 / np.sqrt(2.0) else 'direct'):
+        s3, m3, th3 = jdca.gaussdca(Z, mode='indep', device=device)
+        assert np.max(np.abs(s3 - r.scores)) < 1e-12
+        assert m3 == pytest.approx(r.meff, rel=1e-12) and th3 == pytest.approx(0.2, rel=1e-12)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_indep_gaussdca_multitile_and_long(device):
+    """Multi-tile (L=150), disconnected component splitting, windowed fallback, and edge cases."""
+    # Multi-tile Woodbury vs Direct parity
+    Z = synthetic(260, 150, seed=19, gap=0.3)
+    rw = jdca.indep_gaussdca(Z, device=device, force_route='woodbury')
+    rd = jdca.indep_gaussdca(Z, device=device, force_route='direct')
+    assert np.max(np.abs(rw.scores - rd.scores)) < 1e-4
+
+    # Disconnected 2-domain split (triggering comp_min_L=100) vs full single-component solve
+    rng = np.random.default_rng(23)
+    Z_disc = np.full((121, 200), 20, dtype=np.int8)
+    Z_disc[0] = rng.integers(0, 20, size=200, dtype=np.int8)
+    Z_disc[1:61, :90] = synthetic(60, 90, seed=24, gap=0.05)
+    Z_disc[61:, 110:] = synthetic(60, 90, seed=25, gap=0.05)
+    r_split = jdca.indep_gaussdca(Z_disc, comp_min_L=100, comp_thresh=0.005, device=device)
+    r_full = jdca.indep_gaussdca(Z_disc, comp_thresh=0.0, device=device)
+    assert np.max(np.abs(r_split.scores[:90, 110:])) == 0.0
+    assert np.corrcoef(r_split.scores[:90, :90].ravel(), r_full.scores[:90, :90].ravel())[0, 1] > 0.995
+
+    # Windowed mode (win_thresh=120, win_half=50 on L=160)
+    Z_w = synthetic(100, 160, seed=29, gap=0.1)
+    r_win = jdca.indep_gaussdca(Z_w, win_thresh=120, win_half=50, comp_thresh=0.0, device=device)
+    assert r_win.scores.shape == (160, 160) and np.isfinite(r_win.scores).all()
+    sep = np.abs(np.subtract.outer(np.arange(160), np.arange(160)))
+    assert np.all(r_win.scores[sep > 50] == 0.0)
+    assert np.any(r_win.scores[sep <= 50] != 0.0)
+
+    # Edge cases: M=1 and all-gap columns stay finite
+    r1 = jdca.indep_gaussdca(synthetic(1, 20), device=device)
+    assert r1.scores.shape == (20, 20) and not r1.scores.any() and r1.meff == 1.0
+    Z_gap = synthetic(50, 30, seed=31, gap=0.1)
+    Z_gap[:, 5:10] = 20
+    rg = jdca.indep_gaussdca(Z_gap, device=device)
+    assert np.isfinite(rg.scores).all() and not rg.scores[5:10, :].any() and not rg.col_meff[5:10].any()
+
+
+@pytest.mark.skipif('gpu' not in DEVICES, reason='needs a GPU')
+def test_indep_gpu_memory_fallback(monkeypatch, capsys):
+    """indep_gaussdca falls back cleanly to CPU on GPU OOM."""
+    from jdca import gauss
+
+    def oom(*a, **k):
+        raise RuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 9.99GiB.')
+    Z = synthetic(120, 40, seed=33, gap=0.3)
+    cpu = jdca.indep_gaussdca(Z, device='cpu')
+    monkeypatch.setattr(gauss, '_indep_core_jax', oom)
+    got = jdca.indep_gaussdca(Z, device='gpu')
+    assert np.max(np.abs(got.scores - cpu.scores)) < 1e-12
+    assert 'does not fit in GPU memory' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('M,L,force_route', [
+    (60, 40, 'woodbury'),
+    (60, 40, 'direct'),
+    (900, 30, 'woodbury'),
+    (900, 30, 'direct'),
+])
+@pytest.mark.parametrize('prior,score', [('auto', 'pc'), ('ln21', 'pc'), ('sqrt20', 'fn')])
+def test_span_dca_vs_float64_ref(device, M, L, force_route, prior, score):
+    """span_dca (Woodbury & Direct, auto/sqrt20 & ln21, pc & fn) against float64 dense inverse."""
+    Z = synthetic(M, L, seed=41, gap=0.30)
+    S_ref, m_ref, wi_ref = span_dca_reference(Z, prior=prior, score=score)
+    r = jdca.span_dca(Z, prior=prior, score=score, device=device, force_route=force_route)
+    assert len(r) == 4
+    assert r.theta == pytest.approx(0.2, rel=1e-12)
+    assert r.meff == pytest.approx(m_ref, rel=1e-5)
+    assert np.max(np.abs(r.col_meff - wi_ref)) / max(wi_ref.max(), 1.0) < 1e-5
+    assert np.max(np.abs(r.scores - S_ref)) < 1e-4
+    # 'auto' must equal 'sqrt20' and gaussdca(mode='span') must preserve 3-tuple unpacking
+    if prior == 'auto' and score == 'pc' and force_route == ('woodbury' if M + 1 < L * 21 / np.sqrt(2.0) else 'direct'):
+        r_sq = jdca.span_dca(Z, prior='sqrt20', device=device)
+        assert np.max(np.abs(r_sq.scores - r.scores)) < 1e-12
+        s3, m3, th3 = jdca.gaussdca(Z, mode='span', device=device)
+        assert np.max(np.abs(s3 - r.scores)) < 1e-12
+        assert m3 == pytest.approx(r.meff, rel=1e-12) and th3 == pytest.approx(0.2, rel=1e-12)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_span_dca_multitile_chimera_and_edges(device):
+    """Multi-tile parity, 73:1 chimera invariance, component split, windowed mode, and edge cases."""
+    # Multi-tile Woodbury vs Direct parity
+    Z = synthetic(260, 150, seed=43, gap=0.25)
+    rw = jdca.span_dca(Z, device=device, force_route='woodbury')
+    rd = jdca.span_dca(Z, device=device, force_route='direct')
+    assert np.max(np.abs(rw.scores - rd.scores)) < 1e-4
+
+    # 73:1 chimera invariance: shallow domain (50 seqs) stitched onto 73x deeper domain (3650 seqs) + 1 shared query
+    Z_deep = synthetic(3650, 60, seed=44, gap=0.05)
+    Z_shal = synthetic(50, 50, seed=45, gap=0.05)
+    Z_chi = np.full((1 + 3649 + 49, 110), 20, dtype=np.int8)
+    Z_chi[0, :60] = Z_deep[0]
+    Z_chi[0, 60:] = Z_shal[0]
+    Z_chi[1:3650, :60] = Z_deep[1:]
+    Z_chi[3650:, 60:] = Z_shal[1:]
+    r_alone = jdca.span_dca(Z_shal, device=device)
+    r_chi = jdca.span_dca(Z_chi, comp_thresh=0.0, device=device)
+    sub = r_chi.scores[60:, 60:]
+    assert np.corrcoef(r_alone.scores.ravel(), sub.ravel())[0, 1] > 0.995
+    assert np.max(np.abs(r_alone.col_meff - r_chi.col_meff[60:])) / max(r_alone.col_meff.max(), 1.0) < 0.05
+
+    # Disconnected component split (comp_min_L=100) vs full single-component solve
+    rng = np.random.default_rng(47)
+    Z_disc = np.full((121, 200), 20, dtype=np.int8)
+    Z_disc[0] = rng.integers(0, 20, size=200, dtype=np.int8)
+    Z_disc[1:61, :90] = synthetic(60, 90, seed=48, gap=0.05)
+    Z_disc[61:, 110:] = synthetic(60, 90, seed=49, gap=0.05)
+    r_split = jdca.span_dca(Z_disc, comp_min_L=100, comp_thresh=0.005, device=device)
+    r_full = jdca.span_dca(Z_disc, comp_thresh=0.0, device=device)
+    assert np.max(np.abs(r_split.scores[:90, 110:])) == 0.0
+    assert np.corrcoef(r_split.scores[:90, :90].ravel(), r_full.scores[:90, :90].ravel())[0, 1] > 0.995
+
+    # Windowed mode (win_thresh=120, win_half=50 on L=160)
+    Z_w = synthetic(100, 160, seed=53, gap=0.1)
+    r_win = jdca.span_dca(Z_w, win_thresh=120, win_half=50, comp_thresh=0.0, device=device)
+    assert r_win.scores.shape == (160, 160) and np.isfinite(r_win.scores).all()
+    sep = np.abs(np.subtract.outer(np.arange(160), np.arange(160)))
+    assert np.all(r_win.scores[sep > 50] == 0.0)
+    assert np.any(r_win.scores[sep <= 50] != 0.0)
+
+    # Edge cases: M=1, all-gap columns, custom float prior, and validation errors
+    r1 = jdca.span_dca(synthetic(1, 20), device=device)
+    assert r1.scores.shape == (20, 20) and not r1.scores.any() and r1.meff == 1.0
+    Z_gap = synthetic(50, 30, seed=59, gap=0.1)
+    Z_gap[:, 5:10] = 20
+    rg = jdca.span_dca(Z_gap, device=device)
+    assert np.isfinite(rg.scores).all() and not rg.scores[5:10, :].any() and not rg.col_meff[5:10].any()
+    rc = jdca.span_dca(synthetic(40, 20, seed=61), prior=3.5, device=device)
+    assert np.isfinite(rc.scores).all()
+    with pytest.raises(ValueError):
+        jdca.span_dca(synthetic(40, 20), prior='bogus', device=device)
+    with pytest.raises(ValueError):
+        jdca.span_dca(synthetic(40, 20), prior=-1.0, device=device)
+    with pytest.raises(ValueError):
+        jdca.span_dca(synthetic(40, 20), score='bogus', device=device)
+    with pytest.raises(ValueError):
+        jdca.span_dca(synthetic(40, 20), max_gap_fraction=0.9, device=device)
+    with pytest.raises(ValueError):
+        jdca.span_dca(synthetic(40, 20), w_raw=np.ones(10), device=device)
+    with pytest.raises(ValueError):
+        jdca.gaussdca(synthetic(40, 20), mode='span', pseudocount=0.5, device=device)
+
+
+def test_apc_sqrt_limits():
+    """apc_sqrt nulls constant backgrounds, equals apc_coocc on binary C, converges to apc as O(1/L), and decouples disjoint domains."""
+    rng = np.random.default_rng(71)
+    u = 0.5 + rng.random(24)
+    A = rng.random((24, 24))
+    C_full = np.ones((24, 24)) - np.eye(24)
+    S_const = np.ones((24, 24)) - np.eye(24)
+    assert np.max(np.abs(jdca.apc_sqrt(S_const, C_full))) < 1e-12
+    S = 0.5 * (A + A.T)
+    np.fill_diagonal(S, 0.0)
+    assert np.max(np.abs(jdca.apc_sqrt(S, C_full) - jdca.apc_coocc(S, C_full))) < 1e-12
+    A100 = rng.random((100, 100))
+    S100 = 0.5 * (A100 + A100.T)
+    np.fill_diagonal(S100, 0.0)
+    C100 = np.ones((100, 100)) - np.eye(100)
+    assert np.max(np.abs(jdca.apc_sqrt(S100, C100) - jdca.apc(S100, offdiagonal=True))) < 2e-3
+    # Exact decoupling of disjoint 2-domain block-diagonal C: each block equals its own standalone apc_sqrt to machine precision
+    S2 = np.zeros((30, 30))
+    B1 = rng.random((12, 12)); B1 = 0.5 * (B1 + B1.T); np.fill_diagonal(B1, 0.0)
+    B2 = rng.random((18, 18)); B2 = 0.5 * (B2 + B2.T); np.fill_diagonal(B2, 0.0)
+    S2[:12, :12] = B1
+    S2[12:, 12:] = B2
+    C1 = 1.0 - np.eye(12)
+    C2_blk = 1.0 - np.eye(18)
+    C2 = np.zeros((30, 30))
+    C2[:12, :12] = C1
+    C2[12:, 12:] = C2_blk
+    out = jdca.apc_sqrt(S2, C2)
+    assert np.allclose(out[:12, :12], jdca.apc_sqrt(B1, C1), atol=1e-12)
+    assert np.allclose(out[12:, 12:], jdca.apc_sqrt(B2, C2_blk), atol=1e-12)
+    assert not out[:12, 12:].any()
+    assert np.isfinite(jdca.apc_sqrt(np.outer(u, u) * C_full, C_full)).all()
+
+
+@pytest.mark.skipif('gpu' not in DEVICES, reason='needs a GPU')
+def test_span_gpu_memory_fallback(monkeypatch, capsys):
+    """span_dca falls back cleanly to CPU on GPU OOM."""
+    from jdca import span
+
+    def oom(*a, **k):
+        raise RuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 9.99GiB.')
+    Z = synthetic(120, 40, seed=67, gap=0.3)
+    cpu = jdca.span_dca(Z, device='cpu')
+    monkeypatch.setattr(span, '_span_core_jax', oom)
+    got = jdca.span_dca(Z, device='gpu')
+    assert np.max(np.abs(got.scores - cpu.scores)) < 1e-12
+    assert 'does not fit in GPU memory' in capsys.readouterr().err

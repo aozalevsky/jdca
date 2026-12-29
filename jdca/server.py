@@ -212,9 +212,10 @@ class Server:
 
     def handle(self, conn):
         import numpy as np
-        from .gauss import gaussdca
+        from .gauss import gaussdca, indep_gaussdca
         from .ridge import ridge_dca
-        methods = {'gaussdca': gaussdca, 'ridge_dca': ridge_dca}
+        from .span import span_dca
+        methods = {'gaussdca': gaussdca, 'indep_gaussdca': indep_gaussdca, 'ridge_dca': ridge_dca, 'span_dca': span_dca}
         try:
             if not _same_user(conn):
                 return

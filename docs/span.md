@@ -1,0 +1,129 @@
+# Multi-domain and chimera MSAs: `span_dca` and `indep_gaussdca`
+
+Standard DCA estimators (`jdca.gaussdca`, `jdca.ridge_dca`, `jdca.humphreys_dca`) reweight sequences by full-length identity (where
+gaps match gaps) and normalise the covariance with a single global alignment depth. On partial-coverage, multi-domain, or chimeric
+alignments — where different regions of the query are covered by different homolog families at very different depths — that causes
+two failure modes: phantom gap–gap coevolution across unaligned domains, and deep domains drowning out shallower ones.
+
+jdca adds two overlap-aware, multi-domain / chimera-invariant estimators (both returning `IndepDCA(scores, meff, theta, col_meff)`,
+with per-column effective depth `col_meff` = Wᵢ and `meff` = median Wᵢ over columns with Wᵢ ≥ 1):
+
+* **`jdca.span_dca`** (`--method span`, or `jdca.gaussdca(..., mode='span')`) — a 21-state span-masked Perron–Frobenius
+  mixture-prior ridge DCA with CLT-scaled APC (`jdca.apc_sqrt`). This is the recommended multi-domain and general-purpose add-on: it
+  improves over all four whole-alignment estimators on both multi-domain and single-domain alignments while remaining invariant to
+  chimeric domain depth ratios.
+* **`jdca.indep_gaussdca`** (`jdca.gaussdca(..., mode='indep')`) — a 20-amino-acid gap-masked independence-prior GaussDCA with
+  co-occupancy-weighted APC (`jdca.apc_coocc`), re-implemented on GPU/JAX from the `trilat` SS8 pipeline.
+
+Neither changes the default `jdca.gaussdca` (GaussDCA.jl's estimator).
+
+## The estimators
+
+| | `jdca.span_dca` | `jdca.indep_gaussdca` |
+|---|---|---|
+| alphabet / states | 21 (20 AA + internal deletions; terminal/external overhangs masked by sequence span `[first_aa, last_aa]`) | 20 amino acids (all gap positions masked to zero residual) |
+| sequence reweighting | `jdca.overlap_weights` (gaps never match gaps; overlap ≥ max(15, 0.5 min(lenₐ, lenᵦ)), identity ≥ 0.8) × local domain coverage `qₘ = min(1, lenₘ / L_dom(m))` | `jdca.overlap_weights` |
+| depth normalisation | per-column local harmonic domain depth `W_dom,i` | per-column non-gap effective depth `Wᵢ`, shrinkage `αᵢ = Wᵢ / (Wᵢ + 5)` |
+| regularisation | native per-column ridge `λᵢ = c / √max(Wᵢ, 1)` + per-component non-oscillatory Perron–Frobenius mixture-prior mean modes (`πᵢ = 21 λᵢ / (1 + 21 λᵢ)`). `prior='auto'` / `'sqrt20'` (default): `c = √20` (20-AA DOF); `prior='ln21'`: `c = ln 21` (21-state entropy); or any positive float | block-diagonal independence prior `Aᵢ = A₀ + pc(1 − pc) αᵢ (fᵢ − 1/21)(fᵢ − 1/21)ᵀ` (analytic rank-1 Sherman–Morrison inverse), `pc = adaptive_pseudocount(M, L)` |
+| inverse | Woodbury or Cholesky in float32 (fixed 2048-row Direct chunks) | Woodbury or Cholesky in float32 |
+| pair score | Frobenius norm of the 20 × 20 non-gap block of partial correlations (`score='pc'`, default) or zero-sum-gauged block (`score='fn'`) | Frobenius norm of the zero-sum-gauged 20 × 20 block |
+| correction | CLT-scaled least-squares APC (`jdca.apc_sqrt(S, C_span)`), scaling null background by `√C_span,ij` | co-occupancy-weighted APC (`jdca.apc_coocc(S, C_occ)`) |
+| long chains | connected-component split (`L > 800`, `C_raw ≥ 0.005`), overlapping windows (`L > 1,200`, `win_half = 500`), GPU OOM → CPU fallback | same |
+
+### Why `prior='auto'` defaults to `sqrt20` (and when to use `ln21`)
+
+In `span_dca`, the ridge scale `c / √Wᵢ` is length-independent (in folded 3D proteins each residue has O(1) spatial contacts rather
+than O(L), so scaling with √L over-regularises 900–1,200 residue chains). Two native zero-constant scales sit at the edges of the
+flat optimum:
+
+* **`prior='auto'` / `'sqrt20'` (`c = √(Q − 1) = √20 ≈ 4.472`)**: the single-site 20-AA degree-of-freedom standard error. Slightly
+  stronger on shallow MSAs, chimeric alignments, and downstream 20-AA contact/secondary-structure consumers.
+* **`prior='ln21'` (`c = ln Q = ln 21 ≈ 3.045`)**: the maximum 21-state Shannon entropy in nats. Virtually tied overall and
+  marginally sharper on deep alignments.
+
+### Why `apc_sqrt` uses `√C_span`
+
+Under independent columns, the sample covariance block over `W_span,ij` co-spanned rows has variance proportional to
+`W_span,ij / (W_dom,i W_dom,j)`, so the null Frobenius norm scales as `√C_span,ij` rather than `C_span,ij`. Least-squares APC with
+kernel `K_ij = √C_span,ij` (`K_ij² = C_span,ij`) agrees with classical off-diagonal APC when `C_span = 1` off-diagonal (up to
+`O(1/L)` self-exclusion in the local row mean), decouples disjoint domains exactly when `C_span = 0`, and avoids inverting high- vs
+partial-co-occupancy background scores on multi-domain alignments.
+
+## Contact metrics on the seven AlphaFold DB targets
+
+Same targets, truth (Cβ–Cβ < 8 Å, pLDDT ≥ 70, |i − j| ≥ 6), and 19 metrics as [comparison.md](comparison.md) (`bench/out/metrics.json`,
+default arguments for every method; `P29474` at L = 1,203 uses overlapping windows in `span_dca` and `indep_gaussdca` with the same
+AP = 0.224 as the whole-chain solve). Means over the seven targets, best in bold (lowest for redundancy):
+
+| metric | top | GaussDCA | adaptive | Humphreys et al. | ridge | `indep_gaussdca` | `span_dca` (`auto` / `sqrt20`) | `span_dca` (`ln21`) |
+|---|---|---|---|---|---|---|---|---|
+| precision | L/5 | 0.553 | 0.566 | 0.562 | 0.568 | 0.510 | **0.668** | 0.667 |
+| precision | L/2 | 0.434 | 0.423 | 0.415 | 0.431 | 0.386 | **0.527** | 0.526 |
+| precision | L | 0.340 | 0.331 | 0.329 | 0.335 | 0.309 | **0.415** | 0.413 |
+| long-range | L/5 | 0.520 | 0.520 | 0.513 | 0.504 | 0.503 | 0.596 | **0.605** |
+| long-range | L/2 | 0.381 | 0.390 | 0.383 | 0.377 | 0.379 | **0.463** | 0.462 |
+| long-range | L | 0.294 | 0.300 | 0.296 | 0.298 | 0.283 | 0.348 | **0.354** |
+| tolerant | L/5 | 0.658 | 0.662 | 0.661 | 0.664 | 0.616 | **0.777** | 0.776 |
+| tolerant | L/2 | 0.552 | 0.541 | 0.529 | 0.547 | 0.517 | **0.662** | 0.660 |
+| tolerant | L | 0.462 | 0.458 | 0.455 | 0.465 | 0.450 | **0.572** | 0.571 |
+| patch recall | L/5 | 0.155 | 0.166 | 0.164 | 0.161 | 0.148 | **0.176** | **0.176** |
+| patch recall | L/2 | 0.270 | 0.261 | 0.265 | 0.270 | 0.226 | **0.295** | 0.292 |
+| patch recall | L | 0.352 | 0.346 | 0.351 | 0.351 | 0.311 | **0.389** | 0.387 |
+| SSE-pair | L/5 | **0.294** | 0.279 | 0.291 | 0.286 | 0.251 | 0.285 | 0.291 |
+| SSE-pair | L/2 | 0.430 | 0.428 | 0.422 | 0.421 | 0.355 | **0.437** | **0.437** |
+| SSE-pair | L | 0.522 | 0.510 | 0.502 | 0.523 | 0.434 | **0.545** | 0.544 |
+| redundancy | L/5 | 1.399 | **1.361** | 1.370 | 1.403 | 1.420 | 1.637 | 1.633 |
+| redundancy | L/2 | 1.578 | 1.578 | **1.530** | 1.593 | 1.716 | 1.930 | 1.932 |
+| redundancy | L | 1.863 | 1.856 | **1.816** | 1.859 | 1.988 | 2.227 | 2.236 |
+| average precision | | 0.181 | 0.181 | 0.179 | 0.184 | 0.165 | 0.223 | **0.225** |
+
+Per-target average precision on the seven entries (`span_dca` improves over Humphreys et al. on all 7):
+
+| target | L | M | GaussDCA | adaptive | Humphreys et al. | ridge | `indep_gaussdca` | `span_dca` (`auto`) | `span_dca` (`ln21`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| P34884 | 115 | 2,548 | 0.247 | 0.244 | 0.241 | 0.239 | 0.249 | 0.256 | **0.260** |
+| P0A9S1 | 382 | 17,508 | 0.457 | 0.443 | 0.447 | 0.471 | 0.413 | **0.477** | 0.476 |
+| P57740 | 925 | 1,883 | 0.082 | **0.086** | 0.079 | **0.086** | 0.039 | 0.083 | 0.082 |
+| P49588 | 968 | 17,536 | 0.221 | 0.234 | 0.232 | 0.242 | 0.196 | 0.251 | **0.258** |
+| P53396 | 1,101 | 15,581 | 0.087 | 0.084 | 0.075 | 0.075 | 0.069 | 0.155 | **0.158** |
+| P29474 | 1,203 | 16,793 | 0.116 | 0.123 | 0.121 | 0.114 | 0.120 | **0.224** | **0.224** |
+| P17301 | 1,181 | 17,216 | 0.059 | 0.056 | 0.056 | 0.061 | 0.066 | **0.117** | 0.114 |
+
+Redundancy is higher for `span_dca` because `precision@L` is +0.086 higher (more true contacts land inside the same structural
+patches), while both distinct `patch recall@L` (+0.037) and `SSE-pair@L` (+0.043) also increase.
+
+## Held-out AFDB targets and chimeras
+
+To check that the gains are not specific to the seven entries above, `span_dca` was evaluated on 45 additional stratified AlphaFold
+DB v6 targets (L = 75–968, M = 39–19,744 across shallow/mid/deep and short/medium/long bins; 52 targets combined) and on four real
+61–85:1 chimeras built by stitching deep `P0A9S1` (M = 17,508) onto shallow held-out domains (M = 205–287) with one shared query
+sequence:
+
+| benchmark | GaussDCA | adaptive | Humphreys et al. | ridge | `span_dca` (`auto`) | `span_dca` (`ln21`) |
+|---|---:|---:|---:|---:|---:|---:|
+| 52 AFDB targets, mean AP | 0.145 | 0.140 | 0.140 | 0.148 | **0.162** | **0.162** |
+| 45 held-out AFDB targets, mean AP | 0.139 | 0.134 | 0.134 | 0.143 | **0.152** | **0.152** |
+| Shallow (`M < 300`, n = 11), mean AP | 0.048 | **0.052** | 0.046 | 0.044 | 0.051 | 0.050 |
+| Very long (`L ≥ 900`, n = 6), mean AP | 0.102 | 0.103 | 0.099 | 0.102 | 0.152 | **0.153** |
+| Real 61–85:1 chimeras (alone → in chimera AP) | 0.053 → 0.041 | 0.060 → 0.044 | 0.051 → 0.042 | 0.050 → 0.045 | **0.064 → 0.064** | 0.060 → 0.060 |
+
+Across all 52 targets, `span_dca(prior='auto')` wins on AP against `gaussdca` 41–11, `adaptive` 39–13, `humphreys` 45–7, and
+`ridge` 40–12 (`ln21`: 39–13, 40–12, 46–6, 44–8).
+
+## Time and CPU/GPU parity
+
+Measured on an NVIDIA L40 GPU (JAX 0.11.2, warm batch median of 3 runs) against 8 CPU cores (`OMP_NUM_THREADS=8`) on four real
+ColabFold lab chimeras and two multi-domain CASP12 chains:
+
+| case | M | L | `span_dca` CPU (8c) | `span_dca` GPU (warm) | speedup | rel \|ΔS\| (GPU vs CPU) | `indep_gaussdca` GPU (warm) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `p53TAD_sfGFP` | 485 | 360 | 1.07 s | **0.104 s** | 10.3× | 3.1e-6 | 0.007 s |
+| `T4L_sfGFP` | 1,331 | 430 | 0.79 s | **0.056 s** | 14.0× | 3.5e-7 | 0.017 s |
+| `REAL_8SBU` | 3,179 | 618 | 2.64 s | **0.121 s** | 21.9× | 2.4e-6 | 0.050 s |
+| `Ubq_sfGFP` | 10,143 | 337 | 3.03 s | **0.226 s** | 13.4× | 1.2e-5 | 0.079 s |
+| `CASP12 5uvn_A` | 10,052 | 455 | 5.42 s | **0.335 s** | 16.2× | 4.0e-5 | 0.158 s |
+| `CASP12 5mqp_A` | 14,696 | 624 | 12.87 s | **0.651 s** | 19.8× | 1.6e-5 | 0.275 s |
+
+On synthetic long chains (L = 2,500–4,000, multi-domain disconnected or single-domain windowed), `indep_gaussdca` runs in 0.12–0.33 s
+warm on the L40 (23–32× vs 8 CPU cores) with peak VRAM 192–393 MB; `span_dca` uses the same connected-component split and windowed
+fallback.

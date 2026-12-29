@@ -161,3 +161,224 @@ def humphreys_apc(s):
     out = s - np.outer(s.sum(1), s.sum(0)) / s.sum()
     np.fill_diagonal(out, 0.0)
     return out
+
+
+def overlap_weights_reference(Z, threshold=0.8, min_ov=15):
+    """Direct float64 reference for overlap-aware sequence reweighting (gaps never match gaps)."""
+    Z = np.asarray(Z, np.int64)
+    M, L = Z.shape
+    if M <= 1:
+        return np.ones(M, dtype=np.float64), float(M)
+    O = (Z < 20).astype(np.float64)
+    lr = O.sum(axis=1)
+    oh = np.zeros((M, L * 20), dtype=np.float64)
+    mi, li = np.nonzero(Z < 20)
+    oh[mi, li * 20 + Z[mi, li]] = 1.0
+    ov = O @ O.T
+    mt = oh @ oh.T
+    req = np.maximum(float(min_ov), 0.5 * np.minimum(lr[:, None], lr[None, :]))
+    ok = (ov >= req) & (mt >= float(threshold) * np.maximum(ov, 1.0) - 1e-5)
+    w = 1.0 / np.maximum(ok.sum(axis=1), 1.0)
+    return w, float(w.sum())
+
+
+def indep_gaussdca_reference(Z, pseudocount='adaptive', threshold=0.8, min_ov=15, eps=1e-4, kappa=5.0, use_apc=True):
+    """Direct float64 dense-inverse reference for continuous gap-masked independence-prior GaussDCA."""
+    Z = np.asarray(Z, np.int64)
+    M, L = Z.shape
+    q, s = 21, 20
+    if M < 2 or L < 2:
+        return np.zeros((L, L)), float(M), np.full(L, float(M))
+    w_raw, meff_tot = overlap_weights_reference(Z, threshold=threshold, min_ov=min_ov)
+    O = (Z < 20).astype(np.float64)
+    W_i = (w_raw[:, None] * O).sum(axis=0)
+    W_med = float(np.median(W_i[W_i >= 1.0])) if (W_i >= 1.0).any() else max(meff_tot, 1.0)
+    if pseudocount == 'adaptive':
+        r = M / float(L * s)
+        pc = 0.5 if r > 1.0 else max(0.5, 0.95 - 0.45 * r)
+    else:
+        pc = float(pseudocount)
+
+    fr = np.zeros((L, s), dtype=np.float64)
+    mi, li = np.nonzero(Z < 20)
+    np.add.at(fr, (li, Z[mi, li]), w_raw[mi])
+    W_safe = np.maximum(W_i, 1e-12)
+    f = fr / W_safe[:, None]
+    alpha = W_i / (W_i + kappa)
+    scale_col = np.sqrt((1.0 - pc) * alpha / W_safe)
+    sw_row = np.sqrt(w_raw)
+
+    R = np.zeros((M, L, s), dtype=np.float64)
+    coef = sw_row[mi] * scale_col[li]
+    R[mi, li, :] = -coef[:, None] * f[li, :]
+    R[mi, li, Z[mi, li]] += coef
+    R2 = R.reshape(M, L * s)
+    C = R2.T @ R2
+
+    a = pc / q + eps
+    b = pc / (q * q)
+    A0 = a * np.eye(s) - b
+    df = f - 1.0 / q
+    for i in range(L):
+        sl = slice(i * s, (i + 1) * s)
+        C[sl, sl] += A0 + (pc * (1.0 - pc) * alpha[i]) * np.outer(df[i], df[i])
+
+    J = np.linalg.inv(C)
+    S = np.zeros((L, L), dtype=np.float64)
+    for i in range(L - 1):
+        for j in range(i + 1, L):
+            B = J[i * s:(i + 1) * s, j * s:(j + 1) * s]
+            B = B - B.mean(0, keepdims=True) - B.mean(1, keepdims=True) + B.mean()
+            S[i, j] = S[j, i] = np.sqrt((B ** 2).sum())
+
+    W_ij = (O * w_raw[:, None]).T @ O
+    C_occ = W_ij / np.sqrt(np.maximum(np.outer(W_i, W_i), 1e-12))
+    np.fill_diagonal(C_occ, 0.0)
+    if use_apc:
+        num_i = (S * C_occ).sum(axis=1)
+        den_i = np.maximum(C_occ.sum(axis=1), 1e-6)
+        m_i = num_i / den_i
+        loc_mean = (C_occ @ m_i) / den_i
+        denom_ij = np.sqrt(np.maximum(np.outer(loc_mean, loc_mean), 1e-10))
+        S = C_occ * (S - np.outer(m_i, m_i) / np.maximum(denom_ij, 1e-10))
+        np.fill_diagonal(S, 0.0)
+    return S, W_med, W_i
+
+
+def span_dca_reference(Z, prior='auto', score='pc', threshold=0.8, min_ov=15, coverage_quantile=0.75, use_apc=True):
+    """Direct float64 dense-inverse reference for span-masked 21-state Perron-Frobenius ridge DCA (`span_dca`)."""
+    Z = np.asarray(Z, np.int64)
+    M, L = Z.shape
+    q = 21
+    if M < 2 or L < 2:
+        return np.zeros((L, L)), float(M), np.full(L, float(M))
+    if prior in ('auto', 'sqrt20'):
+        c = float(np.sqrt(20.0))
+    elif prior == 'ln21':
+        c = float(np.log(21.0))
+    else:
+        c = float(prior)
+
+    w_ov, _ = overlap_weights_reference(Z, threshold=threshold, min_ov=min_ov)
+    O = (Z < 20)
+    sl = O.sum(axis=1).astype(np.float64)
+    ulens = np.unique(sl.astype(np.int32))
+    W_u = np.zeros((len(ulens), L), dtype=np.float64)
+    for idx, lv in enumerate(ulens):
+        sel = (sl.astype(np.int32) == lv)
+        W_u[idx] = w_ov[sel] @ O[sel].astype(np.float64)
+    cw = np.cumsum(W_u, axis=0)
+    W_i_ov = cw[-1]
+    L_q = np.where(W_i_ov > 0.0, ulens[np.argmax(cw >= (coverage_quantile * W_i_ov)[None, :], axis=0)].astype(np.float64), 1.0)
+    L_dom_m = (O.astype(np.float64) @ L_q) / np.maximum(sl, 1.0)
+    q_m = np.where(sl > 0.0, np.minimum(1.0, sl / np.maximum(L_dom_m, 1.0)), 0.0)
+    w_use = w_ov * q_m
+
+    any_ng = O.any(axis=1)
+    first = np.argmax(O, axis=1)
+    last = L - 1 - np.argmax(O[:, ::-1], axis=1)
+    cols = np.arange(L)[None, :]
+    mask = (cols >= first[:, None]) & (cols <= last[:, None]) & any_ng[:, None]
+
+    Of = O.astype(np.float64)
+    W_ij = (Of * w_use[:, None]).T @ Of
+    W_i = np.diag(W_ij).copy()
+    active = W_i > 0.0
+    pos = W_i[W_i >= 1.0]
+    W_med = float(np.median(pos)) if len(pos) else max(float(w_use.sum()), 1.0)
+    if int(active.sum()) < 2:
+        return np.zeros((L, L)), W_med, W_i
+
+    m_eff = (mask & active[None, :]).astype(np.float64)
+    W_span_ij = (m_eff * w_use[:, None]).T @ m_eff
+    W_span = np.diag(W_span_ij).copy()
+
+    X = np.eye(q, dtype=np.float64)[Z]
+    fr = np.einsum('m,ml,mla->la', w_use, m_eff, X)
+    f_L = np.where(active[:, None], fr / np.maximum(W_span[:, None], 1e-12), 0.0)
+
+    C_occ = np.where(np.outer(active, active), W_ij / np.sqrt(np.maximum(np.outer(W_i, W_i), 1e-12)), 0.0)
+    np.fill_diagonal(C_occ, 0.0)
+    C_span = W_span_ij / np.sqrt(np.maximum(np.outer(W_span, W_span), 1e-12))
+    np.fill_diagonal(C_span, 0.0)
+
+    sl_s = m_eff.sum(axis=1)
+    Dm = (m_eff @ W_span) / np.maximum(sl_s, 1.0)
+    invD = np.where(sl_s > 0.5, w_use / np.maximum(Dm, 1e-12), 0.0) @ m_eff
+    W_dom = np.where(W_span > 0.0, np.maximum(W_span, W_span / np.maximum(invD, 1e-12)), 0.0)
+    S_span = W_span_ij / np.sqrt(np.maximum(np.outer(W_dom, W_dom), 1e-12))
+
+    # Connected components of C_occ > 0.15
+    adj = C_occ > 0.15
+    seen = np.zeros(L, dtype=bool)
+    comps = []
+    for i in range(L):
+        if seen[i]:
+            continue
+        stk = [i]
+        seen[i] = True
+        comp = []
+        while stk:
+            u = stk.pop()
+            comp.append(u)
+            for nb in np.flatnonzero(adj[u]):
+                if not seen[nb]:
+                    seen[nb] = True
+                    stk.append(int(nb))
+        comps.append(np.array(sorted(comp), dtype=np.int64))
+
+    scored = []
+    for cc in comps:
+        if len(cc) < 2:
+            continue
+        ev, V = np.linalg.eigh(S_span[np.ix_(cc, cc)])
+        rho = np.abs(V.sum(axis=0)) / np.maximum(np.abs(V).sum(axis=0), 1e-12)
+        sel = np.flatnonzero((ev > 1.0) & (rho > 0.5))
+        if len(sel) == 0:
+            sel = np.array([len(ev) - 1])
+        for idx in sel:
+            e = float(ev[idx])
+            if e <= 0.0:
+                continue
+            r = np.zeros(L, dtype=np.float64)
+            vec = V[:, idx]
+            if vec.sum() < 0.0:
+                vec = -vec
+            r[cc] = vec * np.sqrt(e)
+            scored.append((e, r))
+    if not scored:
+        U_pf = np.zeros((1, L), dtype=np.float64)
+    else:
+        scored.sort(key=lambda item: -item[0])
+        U_pf = np.stack([r for _, r in scored[:16]], axis=0)
+
+    lam_L = np.where(active, np.maximum(c / np.sqrt(np.maximum(W_i, 1.0)), 1e-4), 1.0)
+    pi_L = (q * lam_L) / (1.0 + q * lam_L)
+    sc_L = np.where(active & (W_span > 0.0), 1.0 / np.sqrt(np.maximum(W_dom, 1e-12)), 0.0)
+    v_L = np.where(active[:, None], (f_L - (1.0 / q)) * np.sqrt(pi_L)[:, None], 0.0)
+
+    R_emp = ((np.sqrt(w_use)[:, None] * m_eff * sc_L[None, :])[:, :, None] * (X - f_L[None, :, :])).reshape(M, L * q)
+    R_mean = (U_pf[:, :, None] * v_L[None, :, :]).reshape(len(U_pf), L * q)
+    C = R_emp.T @ R_emp + R_mean.T @ R_mean + np.diag(np.repeat(lam_L, q))
+    P = np.linalg.inv(C)
+    d = np.sqrt(np.maximum(np.diag(P), 1e-12))
+
+    S = np.zeros((L, L), dtype=np.float64)
+    for i in range(L - 1):
+        for j in range(i + 1, L):
+            B = P[i * q:i * q + 20, j * q:j * q + 20]
+            if score == 'pc':
+                B = B / np.outer(d[i * q:i * q + 20], d[j * q:j * q + 20])
+            else:
+                B = B - B.mean(0, keepdims=True) - B.mean(1, keepdims=True) + B.mean()
+            S[i, j] = S[j, i] = np.sqrt((B ** 2).sum())
+
+    if use_apc:
+        K = np.sqrt(np.maximum(C_span, 0.0))
+        den = np.maximum(C_span.sum(axis=1), 1e-6)
+        m_i = (S * K).sum(axis=1) / den
+        loc = (C_span @ m_i) / den
+        denom = np.sqrt(np.maximum(np.outer(loc, loc), 1e-10))
+        S = S - K * (np.outer(m_i, m_i) / denom)
+        np.fill_diagonal(S, 0.0)
+    return S, W_med, W_i

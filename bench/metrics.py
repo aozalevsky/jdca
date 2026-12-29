@@ -1,8 +1,9 @@
-"""Contact metrics beyond top-k precision for every estimator, on AlphaFold DB targets (docs/comparison.md, "Other contact metrics").
+"""Contact metrics beyond top-k precision for every estimator, on AlphaFold DB targets (docs/comparison.md, docs/span.md).
 
 Estimators: jdca.gaussdca (GaussDCA.jl's estimator), its adaptive mode, jdca.humphreys_dca (the DCA used by Humphreys et al., their
-settings and APC) and jdca.ridge_dca. Truth: Cb-Cb < 8 A (Ca for Gly) in the AFDB model; only pairs whose two residues have pLDDT >= 70,
-|i - j| >= 6. For the top k = L/5, L/2 and L pairs:
+settings and APC), jdca.ridge_dca, jdca.indep_gaussdca (20-AA gap-masked independence-prior GaussDCA), and jdca.span_dca
+(span-masked 21-state Perron-Frobenius ridge DCA, both default prior='auto' [sqrt20] and prior='ln21'). Truth: Cb-Cb < 8 A (Ca for
+Gly) in the AFDB model; only pairs whose two residues have pLDDT >= 70, |i - j| >= 6. For the top k = L/5, L/2 and L pairs:
   precision        fraction of true contacts;
   long-range       precision among the top k pairs with |i - j| >= 24;
   tolerant         fraction of pairs with a true contact within +-1 in i and in j;
@@ -31,7 +32,10 @@ import jdca                                                     # noqa: E402
 METHODS = {'gaussdca': lambda f: jdca.gaussdca(jdca.read_alignment(f)),
            'adaptive': lambda f: jdca.gaussdca(jdca.read_alignment(f, 1.0), mode='adaptive'),
            'humphreys': lambda f: jdca.humphreys_dca(jdca.read_alignment(f, 1.0)),
-           'ridge': lambda f: jdca.ridge_dca(jdca.read_alignment(f, 1.0))}
+           'ridge': lambda f: jdca.ridge_dca(jdca.read_alignment(f, 1.0)),
+           'indep': lambda f: jdca.indep_gaussdca(jdca.read_alignment(f, 1.0)),
+           'span': lambda f: jdca.span_dca(jdca.read_alignment(f, 1.0)),
+           'span_ln21': lambda f: jdca.span_dca(jdca.read_alignment(f, 1.0), prior='ln21')}
 KS = ('L/5', 'L/2', 'L')
 SSE3 = {'H': 'a', 'G': 'a', 'I': 'a', 'E': 'b', 'B': 'b'}           # DSSP's 8 states -> helix 'a', strand 'b' (anything else: 'c')
 

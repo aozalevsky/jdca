@@ -126,6 +126,8 @@ lowest; values equal at the three decimals shown are all bold):
 * On single targets the order keeps changing. Of the 112 target × metric cases (redundancy excluded), each estimator is the best
   (ties counted for each) in: ridge 52, adaptive 36, GaussDCA 35, Humphreys et al. 15.
 * Seven targets are far too few to separate differences of this size, so the bold marks the best mean here, not a better method.
+* Results for the multi-domain / chimera-invariant add-ons (`jdca.span_dca` and `jdca.indep_gaussdca`) on these same seven targets
+  (and on 45 held-out AFDB entries and chimeras) are in [span.md](span.md).
 
 ## Time
 

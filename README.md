@@ -16,7 +16,7 @@ By default it computes exactly GaussDCA.jl's estimator, with the same settings a
 If you use jdca, please cite the GaussDCA paper ([Citing](#citing)).
 
 [Add-ons](#add-ons), all opt-in, extend it: a resident GPU server, an adaptive setting, a windowed map for long chains, a ridge DCA,
-and the GPU DCA used by Humphreys et al., with the settings of its published script.
+the GPU DCA used by Humphreys et al., and two multi-domain / chimera-invariant estimators (`span_dca` and `indep_gaussdca`).
 
 ## The default: GaussDCA.jl's estimator
 
@@ -120,9 +120,9 @@ None of these changes the default.
 ### Resident GPU server
 
 `jdca-server` keeps one process on the GPU with its programs loaded. Clients (the `jdca` command, `jdca.gaussdca`,
-`jdca.ridge_dca`, `jdca.humphreys_dca`) send the int8 alignment over a Unix socket and get back exactly what the same call
-computes locally. It helps when many separate processes each compute a map; a single Python process computing many maps does not
-need it.
+`jdca.ridge_dca`, `jdca.humphreys_dca`, `jdca.span_dca`, `jdca.indep_gaussdca`) send the int8 alignment over a Unix socket and get
+back exactly what the same call computes locally. It helps when many separate processes each compute a map; a single Python process
+computing many maps does not need it.
 
 ```
 jdca-server start      # background; socket and log in $XDG_RUNTIME_DIR/jdca/ (else /tmp/jdca-<uid>/), mode 0700
@@ -172,14 +172,34 @@ programs, server):
 Neither has a windowed form or a CPU fallback for GPU memory; on the CPU they run the same XLA programs as on the GPU.
 
 Which estimator to use? On seven AlphaFold DB entries, scored with seven contact metrics (six of them at three list lengths),
-GaussDCA, its adaptive mode, the estimator of Humphreys et al. and the ridge DCA are within 0.023 of each other on every
-precision, recall and coverage mean, and none is consistently best ([docs/comparison.md][metrics]).
+GaussDCA, its adaptive mode, the estimator of Humphreys et al. and `ridge_dca` are within 0.023 of each other on every precision,
+recall and coverage mean ([docs/comparison.md][metrics]). For partial-coverage, multi-domain, or chimeric alignments — and across
+both the seven benchmark targets and 45 held-out AFDB entries — `span_dca` improves over all four ([docs/span.md][span]).
+
+### Multi-domain and chimera MSAs: `span_dca` and `indep_gaussdca`
+
+Whole-alignment reweighting (where gaps match gaps) and a single global depth fail on partial-coverage, multi-domain, or chimeric
+alignments. Two overlap-aware estimators address this, both returning `IndepDCA(scores, meff, theta, col_meff)` (with per-column
+effective depth `col_meff`), automatic connected-component splitting (`L > 800`), overlapping windows (`L > 1,200`), and GPU OOM
+fallback to the CPU:
+
+* **`jdca.span_dca`** (`--method span`, or `jdca.gaussdca(..., mode='span')`) — 21-state span-masked Perron–Frobenius mixture-prior
+  ridge DCA with overlap-aware local-coverage weights (`jdca.overlap_weights`), partial-correlation scoring (`score='pc'`, or
+  `score='fn'`), and CLT-scaled least-squares APC (`jdca.apc_sqrt`). Its ridge λᵢ = c / √max(Wᵢ, 1) has zero fitted constants:
+  `prior='auto'` / `'sqrt20'` (default, c = √20, 20-AA DOF), `prior='ln21'` (c = ln 21, 21-state entropy), or a positive float.
+  On the seven AFDB targets it beats Humphreys et al. 7–0 on average precision (0.223 vs 0.179; top-L/5 precision 0.668 vs 0.562),
+  and across 52 AFDB targets it reaches 0.162 AP against 0.148 for `ridge_dca` and 0.140 for `humphreys_dca` ([docs/span.md][span]).
+* **`jdca.indep_gaussdca`** (`jdca.gaussdca(..., mode='indep')`) — 20-amino-acid gap-masked independence-prior GaussDCA with
+  `jdca.overlap_weights` and co-occupancy-weighted APC (`jdca.apc_coocc`).
 
 ```
 jdca alignment.a3m --mode adaptive                  # adaptive mode
 jdca alignment.a3m --window 100                     # windowed map: pairs up to 100 apart, memory independent of L
 jdca alignment.a3m --method humphreys               # the DCA of Humphreys et al., their settings
 jdca alignment.a3m --method ridge                   # ridge DCA, partial correlations
+jdca alignment.a3m --method span                    # span-masked 21-state ridge DCA (prior='auto' -> sqrt20)
+jdca alignment.a3m --method span --prior ln21       # same with 21-state entropy prior ln(21)/sqrt(W_i)
+jdca alignment.a3m --mode indep                     # 20-AA gap-masked independence-prior GaussDCA
 ```
 
 ```python
@@ -187,19 +207,23 @@ r = jdca.gaussdca('alignment.a3m', mode='adaptive')
 r = jdca.gaussdca('alignment.a3m', window=100)
 r = jdca.humphreys_dca('alignment.a3m')
 r = jdca.ridge_dca('alignment.a3m')
+r = jdca.span_dca('alignment.a3m')                  # IndepDCA(scores, meff, theta, col_meff), prior='auto' (sqrt20)
+r = jdca.span_dca('alignment.a3m', prior='ln21')
+r = jdca.indep_gaussdca('alignment.a3m')
 ```
 
 ## Limits
 
-* Memory. A deep alignment, M + 1 ≥ D/√2, takes the Cholesky route (D = 20L for GaussDCA; for `ridge_dca` and `humphreys_dca`
-  D = 21 × L rounded up to its size class). It holds three D × D float32 matrices on the GPU at its peak, whatever M (the
-  sequences stream through in 256-row chunks): for GaussDCA 8.0 GB at L = 1,280 and 11.4 GB at L = 1,536 by XLA's memory
-  analysis. JAX takes at most 75% of a GPU's memory by default (`XLA_PYTHON_CLIENT_MEM_FRACTION`), so on a 16 GB GPU
+* Memory. A deep alignment, M + 1 ≥ D/√2, takes the Cholesky route (D = 20L for GaussDCA and `indep_gaussdca`; for `ridge_dca`,
+  `humphreys_dca` and `span_dca`, D = 21 × L rounded up to its size class). It holds three D × D float32 matrices on the GPU at its
+  peak, whatever M (the sequences stream through in 256-row chunks): for GaussDCA 8.0 GB at L = 1,280 and 11.4 GB at L = 1,536 by
+  XLA's memory analysis. JAX takes at most 75% of a GPU's memory by default (`XLA_PYTHON_CLIENT_MEM_FRACTION`), so on a 16 GB GPU
   the deep route fits up to about L = 1,500 in a fresh process. A long-running process that takes GPU memory as it goes
   (`XLA_PYTHON_CLIENT_PREALLOCATE=false`, as `jdca-server` does) can find its memory pool fragmented by earlier large maps, and a map
   near the limit then goes to the CPU; restarting the server clears that. A shallower alignment takes the Woodbury route, which holds
-  M × D and M × M matrices instead. A GaussDCA map that does not fit in GPU memory is computed on the CPU (with a warning; the
-  CPU route also holds the M × D rows in RAM), or use the windowed map.
+  M × D and M × M matrices instead. A `gaussdca`, `indep_gaussdca`, or `span_dca` map that does not fit in GPU memory falls back to
+  the CPU (with a warning); `indep_gaussdca` and `span_dca` also split disconnected domains automatically above L = 800 and switch to
+  overlapping windows above L = 1,200.
 * XLA's CPU thread pool ignores `OMP_NUM_THREADS`. Use `taskset` to bound the CPU cores the identity counts use.
 
 ## Tests
@@ -209,8 +233,8 @@ pip install -e ".[test]"      # in a clone of this repository
 PYTHONPATH=.:tests pytest tests
 ```
 
-The tests compare jdca with float64 transcriptions of GaussDCA.jl's estimator, of the ridge DCA and, step by step, of the TensorFlow
-graph of Humphreys et al. (`tests/reference.py`), on the CPU and, when JAX sees one, the GPU.
+The tests compare jdca with independent float64 transcriptions of GaussDCA.jl's estimator, the ridge DCA, the TensorFlow graph of
+Humphreys et al., `indep_gaussdca`, and `span_dca` (`tests/reference.py`), on the CPU and, when JAX sees one, the GPU.
 
 ## Acknowledgements
 
@@ -241,3 +265,4 @@ Gloor (2008).
 [windowed]: https://github.com/aozalevsky/jdca/blob/main/docs/windowed.md
 [comparison]: https://github.com/aozalevsky/jdca/blob/main/docs/comparison.md
 [metrics]: https://github.com/aozalevsky/jdca/blob/main/docs/comparison.md#other-contact-metrics
+[span]: https://github.com/aozalevsky/jdca/blob/main/docs/span.md

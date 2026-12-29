@@ -156,3 +156,196 @@ def sequence_weights(Z, theta='auto', dev=None):
     else:
         w = 1.0 / identity_counts(Z, L - int(thresh) + 1, dev)            # distance < thresh  <=>  matches >= L - thresh + 1
     return w, float(w.sum()), theta
+
+
+# ---------------------------------------------------------------------------------------------------------- Overlap-aware weights
+def _ov_encode(B, Lk):
+    """GPU block encoder for overlap-aware weights: 20-state AA one-hot (gap & padding = all zeros) + binary occupancy mask."""
+    j = J.jax()
+    jnp = j.numpy
+    s = Q - 1
+
+    def f(codes):
+        oh = j.nn.one_hot(codes, s, dtype=jnp.int8).reshape(B, Lk * s)
+        occ = (codes < s).astype(jnp.int8)
+        return oh, occ
+    return f
+
+
+def _ov_pair():
+    """GPU upper-triangle block pair for overlap-aware neighbour counts: exact int8 tensor-core dot products + int32 predicates."""
+    j = J.jax()
+    jnp = j.numpy
+
+    def hits(oha, oa, ohb, ob, la, lb, va, vb, min_ov_i, lut):
+        mt = j.lax.dot_general(oha, ohb, (((1,), (1,)), ((), ())), preferred_element_type=jnp.int32)
+        ov = j.lax.dot_general(oa, ob, (((1,), (1,)), ((), ())), preferred_element_type=jnp.int32)
+        min_l = jnp.minimum(la[:, None], lb[None, :])
+        ok = (ov >= min_ov_i) & (2 * ov >= min_l) & (mt >= lut[ov]) & va[:, None] & vb[None, :]
+        return ok.sum(axis=1, dtype=jnp.int32), ok.sum(axis=0, dtype=jnp.int32)
+    return hits
+
+
+def _overlap_order(O, len_row):
+    """Sort sequences by the midpoint of their non-gap span so disjoint domains cluster into separate row blocks."""
+    L = O.shape[1]
+    first = np.argmax(O, axis=1)
+    last = L - 1 - np.argmax(O[:, ::-1], axis=1)
+    mid = np.where(len_row > 0, first + last, -1)
+    return np.argsort(mid, kind='stable')
+
+
+def _overlap_counts_cpu(Z, threshold, min_ov):
+    """Exact CPU overlap-aware neighbour counts via upper-triangle float32 BLAS with exact support-disjointness pruning."""
+    M, L = Z.shape
+    s = Q - 1
+    O = Z < GAP
+    len_row = O.sum(axis=1, dtype=np.int32)
+    order = _overlap_order(O, len_row)
+    Z_ord = np.ascontiguousarray(Z[order])
+    O_ord = O[order]
+    lr_ord = len_row[order]
+
+    min_ov_i = int(np.ceil(float(min_ov)))
+    ov_vals = np.arange(L + 1, dtype=np.float64)
+    min_mt_lut = np.ceil(float(threshold) * np.maximum(ov_vals, 1.0) - 1e-5).astype(np.int32)
+
+    B = int(max(64, min(512, (64 << 20) // max(L * s * 4, 1))))
+    nblk = -(-M // B)
+    supp = [O_ord[i * B:min((i + 1) * B, M)].any(axis=0) for i in range(nblk)]
+    keep = M * L <= 4_000_000
+    cache = {}
+
+    def blk(i):
+        if i in cache:
+            return cache[i]
+        s0, s1 = i * B, min((i + 1) * B, M)
+        Zb = Z_ord[s0:s1]
+        mb = s1 - s0
+        oh = np.zeros((mb, L * s), dtype=np.float32)
+        mi, li = np.nonzero(Zb < GAP)
+        oh[mi, li * s + Zb[mi, li].astype(np.intp)] = 1.0
+        ob = O_ord[s0:s1].astype(np.float32)
+        x = (oh, ob, lr_ord[s0:s1])
+        if keep:
+            cache[i] = x
+        return x
+
+    counts = np.zeros(M, dtype=np.int64)
+    for i in range(nblk):
+        s0, s1 = i * B, min((i + 1) * B, M)
+        oha, oa, la = blk(i)
+        for k in range(i, nblk):
+            if min_ov_i > 0 and int((supp[i] & supp[k]).sum()) < min_ov_i:
+                continue
+            t0, t1 = k * B, min((k + 1) * B, M)
+            ohb, ob, lb = (oha, oa, la) if k == i else blk(k)
+            ov = np.rint(oa @ ob.T).astype(np.int32)
+            mt = np.rint(oha @ ohb.T).astype(np.int32)
+            ok = (ov >= min_ov_i) & (2 * ov >= np.minimum(la[:, None], lb[None, :])) & (mt >= min_mt_lut[ov])
+            counts[s0:s1] += ok.sum(axis=1)
+            if k != i:
+                counts[t0:t1] += ok.sum(axis=0)
+
+    out = np.empty(M, dtype=np.int64)
+    out[order] = np.maximum(counts, 1)
+    return out
+
+
+def _overlap_counts_gpu(Z, threshold, min_ov, dev):
+    """Exact GPU overlap-aware neighbour counts via int8 tensor-core dot products with exact support-disjointness pruning."""
+    j = J.jax()
+    M, L = Z.shape
+    s = Q - 1
+    Lk = J.lbucket(L)
+    B_max = int(max(64, min(_BLOCK['gpu'], _BLOCK_BYTES // (Lk * Q))))
+    B = 256
+    while B < M and B < B_max:
+        B *= 2
+    B = min(B, B_max)
+    nblk = -(-M // B)
+
+    O = Z < GAP
+    len_row = O.sum(axis=1, dtype=np.int32)
+    order = _overlap_order(O, len_row)
+    O_ord = O[order]
+    supp = [O_ord[i * B:min((i + 1) * B, M)].any(axis=0) for i in range(nblk)]
+
+    i32 = np.int32
+    codes = np.full((nblk * B, Lk), Q, i32)
+    codes[:M, :L] = Z[order]
+    lr = np.zeros(nblk * B, i32)
+    lr[:M] = len_row[order]
+    valid = np.zeros(nblk * B, bool)
+    valid[:M] = True
+
+    min_ov_i = int(np.ceil(float(min_ov)))
+    lut = np.full(Lk + 1, L + 1, i32)
+    ov_vals = np.arange(L + 1, dtype=np.float64)
+    lut[:L + 1] = np.ceil(float(threshold) * np.maximum(ov_vals, 1.0) - 1e-5).astype(i32)
+
+    e_enc = J.aot(('ov_enc', B, Lk), _ov_encode(B, Lk), [((B, Lk), i32)], dev)
+    spec_oh, spec_o = ((B, Lk * s), np.int8), ((B, Lk), np.int8)
+    e_pr = J.aot(('ov_hits', B, Lk), _ov_pair(),
+                 [spec_oh, spec_o, spec_oh, spec_o, ((B,), i32), ((B,), i32), ((B,), np.bool_), ((B,), np.bool_),
+                  ((), i32), ((Lk + 1,), i32)], dev)
+
+    put = lambda x: j.device_put(x, dev)
+    min_ov_d, lut_d = put(i32(min_ov_i)), put(lut)
+    keep = nblk * B * Lk * Q <= _CACHE_BYTES
+    cache = {}
+
+    def blk(i):
+        if i in cache:
+            return cache[i]
+        s0, s1 = i * B, (i + 1) * B
+        oh, occ = e_enc(put(codes[s0:s1]))
+        x = (oh, occ, put(lr[s0:s1]), put(valid[s0:s1]))
+        if keep:
+            cache[i] = x
+        return x
+
+    acc = [None] * nblk
+    for i in range(nblk):
+        oha, oa, la, va = blk(i)
+        for k in range(i, nblk):
+            if min_ov_i > 0 and int((supp[i] & supp[k]).sum()) < min_ov_i:
+                continue
+            ohb, ob, lb, vb = (oha, oa, la, va) if k == i else blk(k)
+            r, c = e_pr(oha, oa, ohb, ob, la, lb, va, vb, min_ov_d, lut_d)
+            acc[i] = r if acc[i] is None else acc[i] + r
+            if k != i:
+                acc[k] = c if acc[k] is None else acc[k] + c
+
+    n = np.concatenate([np.asarray(x, np.int64) if x is not None else np.zeros(B, np.int64) for x in acc])
+    out = np.empty(M, np.int64)
+    out[order] = np.maximum(n[:M], 1)
+    return out
+
+
+def overlap_counts(Z, threshold=0.8, min_ov=15, dev=None):
+    """Overlap-aware neighbour counts (gaps never match gaps).
+
+    Two sequences a, b are neighbours iff their shared non-gap overlap satisfies
+        ov >= max(min_ov, 0.5 * min(len_a, len_b))  and  matches >= threshold * max(ov, 1) - 1e-5.
+    Returns int64[M] counts clamped below at 1 (so rows shorter than min_ov receive weight 1).
+    """
+    Z = np.asarray(Z)
+    if not 0.0 <= float(threshold) <= 1.0:
+        raise ValueError(f'threshold={threshold!r}: expected a fraction in [0, 1]')
+    if float(min_ov) < 0.0:
+        raise ValueError(f'min_ov={min_ov!r}: expected >= 0')
+    M = Z.shape[0]
+    if M <= 1:
+        return np.ones(M, dtype=np.int64)
+    dev = dev or J.device()
+    if dev.platform == 'cpu':
+        return _overlap_counts_cpu(Z, threshold, min_ov)
+    return _overlap_counts_gpu(Z, threshold, min_ov, dev)
+
+
+def overlap_weights(Z, threshold=0.8, min_ov=15, dev=None):
+    """Overlap-aware sequence weights (gaps never match gaps). Returns (weights float64[M], sum(weights))."""
+    c = overlap_counts(Z, threshold=threshold, min_ov=min_ov, dev=dev)
+    w = 1.0 / c.astype(np.float64)
+    return w, float(w.sum())

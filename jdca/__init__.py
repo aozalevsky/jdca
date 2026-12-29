@@ -1,10 +1,11 @@
-"""jdca: GaussDCA for fast GPU inference -- a re-implementation of GaussDCA (Baldassi et al. 2014) in JAX and BLAS."""
+"""jdca: fast GPU/CPU direct-coupling analysis in JAX and BLAS (GaussDCA, ridge DCA, Humphreys et al., indep_gaussdca, span_dca)."""
 from .alignment import read_alignment
-from .gauss import DCA, apc, gaussdca
+from .gauss import DCA, IndepDCA, apc, apc_coocc, gaussdca, indep_gaussdca
 from .ridge import humphreys_dca, ridge_dca
-from .weights import identity_counts, mean_identity, sequence_weights
+from .span import apc_sqrt, span_dca
+from .weights import identity_counts, mean_identity, overlap_counts, overlap_weights, sequence_weights
 
-__version__ = '0.1.1'
+__version__ = '0.2.0'
 
 
 def ranking(scores, min_separation=5):
@@ -18,5 +19,6 @@ def ranking(scores, min_separation=5):
     return i[o], j[o], s[o]
 
 
-__all__ = ['DCA', 'apc', 'gaussdca', 'humphreys_dca', 'identity_counts', 'mean_identity', 'ranking', 'read_alignment',
-           'ridge_dca', 'sequence_weights']
+__all__ = ['DCA', 'IndepDCA', 'apc', 'apc_coocc', 'apc_sqrt', 'gaussdca', 'humphreys_dca', 'identity_counts',
+           'indep_gaussdca', 'mean_identity', 'overlap_counts', 'overlap_weights', 'ranking', 'read_alignment',
+           'ridge_dca', 'sequence_weights', 'span_dca']

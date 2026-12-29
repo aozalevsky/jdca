@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-from . import gaussdca, humphreys_dca, ranking, read_alignment, ridge_dca
+from . import gaussdca, humphreys_dca, ranking, read_alignment, ridge_dca, span_dca
 from .gauss import MODES
 
 
@@ -15,23 +15,34 @@ def fraction_or_auto(s):
         raise argparse.ArgumentTypeError(f"expected 'auto' or a fraction, not {s!r}") from None
 
 
+def span_prior_arg(s):
+    if s in ('auto', 'sqrt20', 'ln21'):
+        return s
+    try:
+        return float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected 'auto', 'sqrt20', 'ln21', or a positive float, not {s!r}") from None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='jdca', description=__doc__)
     ap.add_argument('alignment')
     ap.add_argument('-o', '--out', help='output file (default: stdout)')
-    ap.add_argument('--method', choices=['gauss', 'ridge', 'humphreys'], default='gauss',
-                    help='GaussDCA (default), ridge DCA, or the DCA of Humphreys et al. with their settings')
+    ap.add_argument('--method', choices=['gauss', 'ridge', 'humphreys', 'span'], default='gauss',
+                    help='GaussDCA (default), ridge DCA, Humphreys et al., or span-masked 21-state ridge DCA')
     ap.add_argument('--mode', choices=sorted(MODES), default='auto',
-                    help="GaussDCA settings: 'auto' (default, GaussDCA.jl's defaults) or 'adaptive' (see README)")
+                    help="GaussDCA settings: 'auto' (default, GaussDCA.jl), 'adaptive', 'indep' (20-AA gap-masked), or 'span'")
+    ap.add_argument('--prior', type=span_prior_arg, default='auto',
+                    help="span_dca ridge prior: 'auto'/'sqrt20' (default, sqrt(20)/sqrt(W_i)), 'ln21' (ln(21)/sqrt(W_i)), or float")
     ap.add_argument('--pseudocount', type=float, default=None, help="GaussDCA pseudocount (default: the mode's)")
-    ap.add_argument('--theta', type=fraction_or_auto, default=None, help="GaussDCA reweighting threshold, a fraction or 'auto' (auto mode default)")
+    ap.add_argument('--theta', type=fraction_or_auto, default=None, help="reweighting threshold, a fraction or 'auto' (auto mode default)")
     ap.add_argument('--max-gap-fraction', type=float, default=None,
-                    help='drop sequences with more gaps (default: 0.9 in auto mode, 1.0 in adaptive mode and for ridge)')
+                    help='drop sequences with more gaps (default: 0.9 in auto mode, 1.0 in adaptive/indep/span/ridge)')
     ap.add_argument('--ridge', type=float, default=None, help='ridge constant c (default 4.07, or 5.11 with --single-ridge)')
     ap.add_argument('--single-ridge', action='store_true', help='one ridge c / sqrt(Meff) instead of c / sqrt(n_i) per column')
-    ap.add_argument('--score', choices=['pc', 'fn'], default='pc', help='ridge score: partial correlations (default) or raw block')
+    ap.add_argument('--score', choices=['pc', 'fn'], default='pc', help='ridge/span score: partial correlations (default) or Frobenius norm')
     ap.add_argument('--window', type=int, default=None,
-                    help='windowed GaussDCA for very long chains: tiles of 2W+1 columns, pairs up to W apart (default: whole chain)')
+                    help='windowed DCA for very long chains: tiles of 2W+1 columns, pairs up to W apart (default: whole chain)')
     ap.add_argument('--min-separation', type=int, default=5, help='smallest |i - j| written (default 5)')
     ap.add_argument('--device', choices=['auto', 'server', 'gpu', 'cpu'], default='auto')
     a = ap.parse_args(argv)
@@ -42,11 +53,17 @@ def main(argv=None):
     gauss_opts = (('--mode', a.mode != 'auto'), ('--pseudocount', a.pseudocount is not None), ('--theta', a.theta is not None),
                   ('--window', a.window is not None))
     ridge_opts = (('--ridge', a.ridge is not None), ('--single-ridge', a.single_ridge), ('--score', a.score != 'pc'))
-    ignored = [o for o, v in {'gauss': ridge_opts, 'ridge': gauss_opts,
-                              'humphreys': gauss_opts + ridge_opts + (('--max-gap-fraction', a.max_gap_fraction is not None),)}[a.method] if v]
+    span_only = (('--prior', a.prior != 'auto'),)
+    ignored = [o for o, v in {
+        'gauss': ridge_opts + span_only,
+        'ridge': gauss_opts + span_only,
+        'humphreys': gauss_opts + ridge_opts + span_only + (('--max-gap-fraction', a.max_gap_fraction is not None),),
+        'span': (('--mode', a.mode != 'auto'), ('--pseudocount', a.pseudocount is not None),
+                 ('--ridge', a.ridge is not None), ('--single-ridge', a.single_ridge)),
+    }[a.method] if v]
     if ignored:
         print(f'jdca: {", ".join(ignored)} do(es) not apply to --method {a.method}; ignored', file=sys.stderr)
-    if a.method == 'gauss' and a.window is not None and a.window < a.min_separation:
+    if a.method in ('gauss', 'span') and a.window is not None and a.window < a.min_separation:
         print(f'jdca: --window {a.window} < --min-separation {a.min_separation}: no pair can be written', file=sys.stderr)
     t = time.perf_counter()
     try:
@@ -56,6 +73,16 @@ def main(argv=None):
         elif a.method == 'ridge':
             Z = read_alignment(a.alignment, 1.0 if a.max_gap_fraction is None else a.max_gap_fraction)
             r = ridge_dca(Z, c=a.ridge, column_ridge=not a.single_ridge, score=a.score, device=a.device)
+        elif a.method == 'span':
+            Z = read_alignment(a.alignment, 1.0 if a.max_gap_fraction is None else a.max_gap_fraction)
+            if a.theta == 'auto':
+                raise ValueError("--method span does not support --theta auto; pass a dissimilarity fraction in [0, 1]")
+            threshold = 0.8 if a.theta is None else 1.0 - float(a.theta)
+            kw = dict(prior=a.prior, score=a.score, threshold=threshold, device=a.device)
+            if a.window is not None:
+                kw['win_thresh'] = 2 * int(a.window) + 1
+                kw['win_half'] = int(a.window)
+            r = span_dca(Z, **kw)
         else:
             Z = read_alignment(a.alignment, 1.0)
             r = humphreys_dca(Z, device=a.device)

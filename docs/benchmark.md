@@ -98,7 +98,8 @@ allocation for 0.1 s or more.
 ## Beyond GaussDCA.jl
 
 jdca's add-ons have their own notes: the adaptive mode ([adaptive.md](adaptive.md)), the windowed map for long chains
-([windowed.md](windowed.md)), and the DCA of Humphreys et al. with the ridge DCA ([comparison.md](comparison.md)).
+([windowed.md](windowed.md)), the DCA of Humphreys et al. with the ridge DCA ([comparison.md](comparison.md)), and the multi-domain
+/ chimera-invariant `span_dca` and `indep_gaussdca` ([span.md](span.md)).
 
 ## Reproduce
 
