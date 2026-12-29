@@ -25,7 +25,7 @@ Neither changes the default `jdca.gaussdca` (GaussDCA.jl's estimator).
 | sequence reweighting | `jdca.overlap_weights` (gaps never match gaps; overlap ≥ max(15, 0.5 min(lenₐ, lenᵦ)), identity ≥ 0.8) × local domain coverage `qₘ = min(1, lenₘ / L_dom(m))` | `jdca.overlap_weights` |
 | depth normalisation | per-column local harmonic domain depth `W_dom,i` | per-column non-gap effective depth `Wᵢ`, shrinkage `αᵢ = Wᵢ / (Wᵢ + 5)` |
 | regularisation | native per-column ridge `λᵢ = c / √max(Wᵢ, 1)` + per-component non-oscillatory Perron–Frobenius mixture-prior mean modes (`πᵢ = 21 λᵢ / (1 + 21 λᵢ)`). `prior='auto'` / `'sqrt20'` (default): `c = √20` (20-AA DOF); `prior='ln21'`: `c = ln 21` (21-state entropy); or any positive float | block-diagonal independence prior `Aᵢ = A₀ + pc(1 − pc) αᵢ (fᵢ − 1/21)(fᵢ − 1/21)ᵀ` (analytic rank-1 Sherman–Morrison inverse), `pc = adaptive_pseudocount(M, L)` |
-| inverse | Woodbury or Cholesky in float32 (fixed 2048-row Direct chunks) | Woodbury or Cholesky in float32 |
+| inverse | Woodbury or Cholesky in float32 (single `int8` H2D upload, fused GPU prep/frequencies, adaptive 256–2048-row Direct chunks) | Woodbury or Cholesky in float32 |
 | pair score | Frobenius norm of the 20 × 20 non-gap block of partial correlations (`score='pc'`, default) or zero-sum-gauged block (`score='fn'`) | Frobenius norm of the zero-sum-gauged 20 × 20 block |
 | correction | CLT-scaled least-squares APC (`jdca.apc_sqrt(S, C_span)`), scaling null background by `√C_span,ij` | co-occupancy-weighted APC (`jdca.apc_coocc(S, C_occ)`) |
 | long chains | connected-component split (`L > 800`, `C_raw ≥ 0.005`), overlapping windows (`L > 1,200`, `win_half = 500`), GPU OOM → CPU fallback | same |
@@ -189,18 +189,25 @@ ColabFold hybrid MSAs; on `4HEA` Complex I PPI screening (91 pairs), zMax ROC-AU
 
 ### Multi-chain GPU speed & CPU / float64 parity
 
-Measured on an NVIDIA L40 GPU (JAX 0.11.2, warm median of 3 runs) against 8 CPU cores (`OMP_NUM_THREADS=8`):
+Measured on an NVIDIA L40 GPU (JAX 0.11.2, warm median of 5 runs in `0.2.2`) against 8 CPU cores (`OMP_NUM_THREADS=8`) and
+against `0.2.1` on the same GPU:
 
-| complex | M (M_pair) | L | chains | CPU (8c) | GPU (warm) | speedup | max \|ΔS\| (GPU vs CPU) | `block_zscore` gates |
-|---|---:|---:|---|---:|---:|---:|---:|---|
-| `1UB4_MazFE` | 11,594 (2,740) | 195 | `(110, 85)` | 1.73 s | **0.133 s** | 12.9× | 2.85e-6 (`ref64: 2.85e-6`) | `[0.55]` |
-| `1FM0_MoaDE` | 21,426 (11,140) | 231 | `(81, 150)` | 6.81 s | **0.437 s** | 15.6× | 1.28e-5 (`ref64: 1.28e-5`) | `[1.00]` |
-| `1EFP_ETF` | 43,545 (27,947) | 559 | `(307, 252)` | 82.84 s | **2.030 s** | 40.8× | 1.66e-5 | `[1.00]` |
-| `2D1P_TusBCD` | 11,700 (4,736) | 354 | `(140, 119, 95)` | 3.98 s | **0.362 s** | 11.0× | 6.17e-6 | `[1.00, 1.00, 1.00]` |
-| `1RHZ_SecYEG` | 7,396 (1,818) | 563 | `(436, 74, 53)` | 4.21 s | **0.262 s** | 16.1× | 2.67e-6 | `[0.00, 0.00, 0.00]` |
-| `1VFB_AbAg` | 22,854 (1,245) | 352 | `(107, 116, 129)` | 2.91 s | **0.161 s** | 18.1× | 8.55e-6 | `[1.00, 0.00, 0.00]` |
-| `1BXR_A_B` | 1,004 (1,004) | 1,452 | `(1073, 379)` | 8.98 s | **0.466 s** | 19.3× | 5.76e-7 | `[1.00]` |
+| complex | M (M_pair) | L | chains | CPU (8c) | GPU `0.2.1` | GPU `0.2.2` | vs CPU (`0.2.1`) | max \|ΔS\| (GPU vs CPU) | `block_zscore` gates |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---|
+| `1UB4_MazFE` | 11,594 (2,740) | 195 | `(110, 85)` | 1.73 s | 0.133 s | **0.048 s** | 36.0× (2.76×) | 3.41e-6 (`ref64: 3.41e-6`) | `[0.55]` |
+| `1FM0_MoaDE` | 21,426 (11,140) | 231 | `(81, 150)` | 6.81 s | 0.437 s | **0.261 s** | 26.1× (1.68×) | 1.38e-5 (`ref64: 1.38e-5`) | `[1.00]` |
+| `1EFP_ETF` | 43,545 (27,947) | 559 | `(307, 252)` | 82.84 s | 2.030 s | **0.899 s** | 92.1× (2.26×) | 1.75e-5 | `[1.00]` |
+| `2D1P_TusBCD` | 11,700 (4,736) | 354 | `(140, 119, 95)` | 3.98 s | 0.362 s | **0.169 s** | 23.6× (2.14×) | 6.61e-6 | `[1.00, 1.00, 1.00]` |
+| `1RHZ_SecYEG` | 7,396 (1,818) | 563 | `(436, 74, 53)` | 4.21 s | 0.262 s | **0.184 s** | 22.9× (1.42×) | 2.41e-6 | `[0.00, 0.00, 0.00]` |
+| `1VFB_AbAg` | 22,854 (1,245) | 352 | `(107, 116, 129)` | 2.91 s | 0.161 s | **0.099 s** | 29.5× (1.63×) | 9.29e-6 | `[1.00, 0.00, 0.00]` |
+| `1BXR_A_B` | 1,004 (1,004) | 1,452 | `(1073, 379)` | 8.98 s | 0.466 s | **0.217 s** | 41.3× (2.15×) | 5.88e-7 | `[1.00]` |
+
+Single-chain `span_dca` benefits from the same plain-JAX pipeline (`0.2.1 → 0.2.2` warm on L40: `1UB4_chA` 139.2 → 98.0 ms,
+1.42×; `1EFP_chA` 455.9 → 210.5 ms, 2.17×; `1BXR_chA` 203.5 → 80.3 ms, 2.53×; all `max|ΔS| ≤ 1.66e-5` vs CPU): single `int8`
+H2D upload across `overlap_counts`, prep, and solve; fused GPU coverage/span/frequency/harmonic-depth kernels; vectorized `K`-chain
+Tier-2 kernels; GPU `eigh` for `L ≥ 192`; inter-chain tile skipping in `_tile_scores`; adaptive up-to-2048-row Direct Gram chunks;
+and C-vectorized `apc_rect` median polish.
 
 On `1VFB_AbAg` (Light + Heavy + Lysozyme), `block_zscore` passes Light–Heavy (`1.00`) and rejects both falsely paired Ab–Ag blocks
 (`0.00, 0.00`); on `1BXR_A_B` (`L = 1,452 > 1,200`), non-windowed Woodbury preserves inter-chain contacts at `|i − j| > 500` in
-0.47 s warm on the L40. GPU Woodbury vs Direct route parity is `4.69e-6` (`1UB4`) and `5.49e-6` (`2D1P`).
+0.22 s warm on the L40. GPU Woodbury vs Direct route parity is `5.03e-6` (`1UB4_MazFE`) and `5.91e-6` (`2D1P_TusBCD`).

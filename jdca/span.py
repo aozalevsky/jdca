@@ -106,6 +106,15 @@ def apc_sqrt(S, C):
     return out
 
 
+def _fast_nanmedian(X, axis):
+    """Exact C-vectorized nanmedian along axis 0 or 1 (assumes every slice along `axis` has >= 1 non-NaN)."""
+    A = X.T if axis == 0 else X
+    S = np.sort(A, axis=1)
+    n = (~np.isnan(S)).sum(axis=1)
+    r = np.arange(S.shape[0])
+    return 0.5 * (S[r, (n - 1) // 2] + S[r, n // 2])
+
+
 def apc_rect(S_ab, C_ab, n_iter=3):
     """Zero-parameter Tukey (1977) L1 median-polish rectangular APC on log(S_ij / sqrt(C_ij)).
 
@@ -138,15 +147,16 @@ def apc_rect(S_ab, C_ab, n_iter=3):
     a = np.zeros(S.shape[0], dtype=np.float64)
     b = np.zeros(S.shape[1], dtype=np.float64)
     R = L.copy()
+    has_nan = bool(np.isnan(R).any())
     for _ in range(int(n_iter)):
         if row_ok.any():
             dr = np.zeros(S.shape[0], dtype=np.float64)
-            dr[row_ok] = np.nanmedian(R[row_ok], axis=1)
+            dr[row_ok] = _fast_nanmedian(R[row_ok], axis=1) if has_nan else np.median(R[row_ok], axis=1)
             a += dr
             R = R - dr[:, None]
         if col_ok.any():
             dc = np.zeros(S.shape[1], dtype=np.float64)
-            dc[col_ok] = np.nanmedian(R[:, col_ok], axis=0)
+            dc[col_ok] = _fast_nanmedian(R[:, col_ok], axis=0) if has_nan else np.median(R[:, col_ok], axis=0)
             b += dc
             R = R - dc[None, :]
     valid_rc = row_ok[:, None] & col_ok[None, :]
@@ -261,13 +271,20 @@ def block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_g
 def _local_coverage_weights(Z, w_ov, quantile=0.75):
     """Per-sequence local domain coverage factor q_m = min(1, len_m / L_dom(m)) in [0, 1]."""
     O = (Z < GAP)
+    M, L = O.shape
     sl = O.sum(axis=1).astype(np.float64)
     sl_i = sl.astype(np.int32)
-    ulens = np.unique(sl_i)
-    W_u = np.zeros((len(ulens), Z.shape[1]), dtype=np.float64)
-    for idx, lv in enumerate(ulens):
-        sel = (sl_i == lv)
-        W_u[idx] = w_ov[sel] @ O[sel].astype(np.float64)
+    order = np.argsort(sl_i, kind='stable')
+    sl_s = sl_i[order]
+    ulens, starts = np.unique(sl_s, return_index=True)
+    if M * L <= 4_000_000:
+        W_u = np.add.reduceat(O[order] * w_ov[order, None], starts, axis=0)
+    else:
+        W_u = np.zeros((len(ulens), L), dtype=np.float64)
+        ends = np.append(starts[1:], M)
+        for idx, (s0, s1) in enumerate(zip(starts, ends)):
+            rows = order[s0:s1]
+            W_u[idx] = w_ov[rows] @ O[rows].astype(np.float64)
     cw = np.cumsum(W_u, axis=0)
     W_i = cw[-1]
     L_q = np.where(W_i > 0.0, ulens[np.argmax(cw >= (quantile * W_i)[None, :], axis=0)].astype(np.float64), 1.0)
@@ -286,16 +303,32 @@ def _span_mask(Z):
     return (cols >= first[:, None]) & (cols <= last[:, None]) & any_ng[:, None]
 
 
-def _pf_per_comp_basis(C_occ, S_span, thresh=0.15, max_k=_MAX_PF_MODES):
+def _eigh_gpu(sub, dev):
+    """Bucketed GPU float32 symmetric eigendecomposition for positive modes (zero-padded eigenvalues are 0 <= 1)."""
+    j = J.jax()
+    n = sub.shape[0]
+    Lb = J.lbucket(n)
+    e_fn = J.aot(('sp_eigh', Lb), lambda A: j.numpy.linalg.eigh(A), [((Lb, Lb), np.float32)], dev)
+    A = np.zeros((Lb, Lb), dtype=np.float32)
+    A[:n, :n] = sub.astype(np.float32)
+    ev, V = e_fn(j.device_put(A, dev))
+    return np.asarray(ev, dtype=np.float64), np.asarray(V, dtype=np.float64)[:n, :]
+
+
+def _pf_per_comp_basis(C_occ, S_span, thresh=0.15, max_k=_MAX_PF_MODES, dev=None):
     """Per-component non-oscillatory Perron-Frobenius domain basis U_pf (K_b, L) float32."""
     L = C_occ.shape[0]
     comps = _connected_components(C_occ > thresh)
+    use_gpu = dev is not None and dev.platform != 'cpu'
     scored = []
     for c in comps:
         if len(c) < 2:
             continue
         sub = S_span[np.ix_(c, c)]
-        ev, V = np.linalg.eigh(sub)
+        if use_gpu and len(c) >= 192:
+            ev, V = _eigh_gpu(sub, dev)
+        else:
+            ev, V = np.linalg.eigh(sub)
         rho = np.abs(V.sum(axis=0)) / np.maximum(np.abs(V).sum(axis=0), 1e-12)
         sel = np.flatnonzero((ev > 1.0) & (rho > 0.5))
         if len(sel) == 0:
@@ -512,80 +545,199 @@ def _make_tile_scores(Lb, is_pc):
     nt = Lp // tile
     HI = lax.Precision.HIGHEST
 
-    def _tile_scores(Zm_p, dP_p, k1, is_dir):
+    def _tile_scores(Zm_p, dP_p, tile_mask, k1, is_dir):
         nongap = lambda X: X.reshape(256, tile, Q)[:, :, :20].reshape(256, tile * 20)
 
         def outer(ti, S):
             def inner(tj, S):
-                i0, j0 = ti * tile, tj * tile
-                k0 = lax.cond(is_dir, lambda: (j0 * Q) // 256, lambda: jnp.int32(0))
+                def compute(_):
+                    i0, j0 = ti * tile, tj * tile
+                    k0 = lax.cond(is_dir, lambda: (j0 * Q) // 256, lambda: jnp.int32(0))
 
-                def body(k, acc):
-                    Zi = nongap(lax.dynamic_slice(Zm_p, (k * 256, i0 * Q), (256, tile * Q)))
-                    Zj = nongap(lax.dynamic_slice(Zm_p, (k * 256, j0 * Q), (256, tile * Q)))
-                    return acc + jnp.matmul(Zi.T, Zj, precision=HI)
+                    def body(k, acc):
+                        Zi = nongap(lax.dynamic_slice(Zm_p, (k * 256, i0 * Q), (256, tile * Q)))
+                        Zj = nongap(lax.dynamic_slice(Zm_p, (k * 256, j0 * Q), (256, tile * Q)))
+                        return acc + jnp.matmul(Zi.T, Zj, precision=HI)
 
-                T = lax.fori_loop(k0, k1, body, jnp.zeros((tile * 20, tile * 20), jnp.float32)).reshape(tile, 20, tile, 20)
-                if is_pc:
-                    di = lax.dynamic_slice_in_dim(dP_p, i0 * Q, tile * Q).reshape(tile, Q)[:, :20]
-                    dj = lax.dynamic_slice_in_dim(dP_p, j0 * Q, tile * Q).reshape(tile, Q)[:, :20]
-                    T = T / jnp.sqrt(jnp.maximum(di[:, :, None, None] * dj[None, None, :, :], jnp.float32(1e-12)))
-                else:
-                    T = T - T.mean(1, keepdims=True) - T.mean(3, keepdims=True) + T.mean((1, 3), keepdims=True)
-                return lax.dynamic_update_slice(S, jnp.sqrt((T ** 2).sum((1, 3))), (i0, j0))
+                    T = lax.fori_loop(k0, k1, body, jnp.zeros((tile * 20, tile * 20), jnp.float32)).reshape(tile, 20, tile, 20)
+                    if is_pc:
+                        di = lax.dynamic_slice_in_dim(dP_p, i0 * Q, tile * Q).reshape(tile, Q)[:, :20]
+                        dj = lax.dynamic_slice_in_dim(dP_p, j0 * Q, tile * Q).reshape(tile, Q)[:, :20]
+                        T = T / jnp.sqrt(jnp.maximum(di[:, :, None, None] * dj[None, None, :, :], jnp.float32(1e-12)))
+                    else:
+                        T = T - T.mean(1, keepdims=True) - T.mean(3, keepdims=True) + T.mean((1, 3), keepdims=True)
+                    return jnp.sqrt((T ** 2).sum((1, 3)))
+
+                blk = lax.cond(tile_mask[ti, tj], compute, lambda _: jnp.zeros((tile, tile), jnp.float32), None)
+                return lax.dynamic_update_slice(S, blk, (ti * tile, tj * tile))
 
             return lax.fori_loop(ti, nt, inner, S)
 
         return lax.fori_loop(0, nt, outer, jnp.zeros((Lp, Lp), jnp.float32))
 
-    return _tile_scores, Lp
+    return _tile_scores, tile, Lp, nt
 
 
-def _span_gpu_programs(Lb, is_pc):
+def _real_tile_mask(L, tile, nt):
+    m = np.zeros((nt, nt), dtype=np.bool_)
+    for ti in range(nt):
+        if ti * tile >= L:
+            break
+        for tj in range(ti, nt):
+            if tj * tile >= L:
+                break
+            m[ti, tj] = True
+    return m
+
+
+def _inter_tile_mask(L, sls, tile, nt, active_pairs=None):
+    """Upper-triangle tile mask True iff tile (ti, tj) overlaps at least one active off-diagonal inter-chain block."""
+    cid = np.full(nt * tile, -1, dtype=np.int32)
+    for k, sl in enumerate(sls):
+        cid[sl] = k
+    m = np.zeros((nt, nt), dtype=np.bool_)
+    sets = [set(int(x) for x in cid[t * tile:(t + 1) * tile] if x >= 0) for t in range(nt)]
+    for ti in range(nt):
+        si = sets[ti]
+        if not si:
+            continue
+        for tj in range(ti, nt):
+            sj = sets[tj]
+            if not sj:
+                continue
+            for a in si:
+                for b in sj:
+                    if a != b and (active_pairs is None or active_pairs[a, b]):
+                        m[ti, tj] = True
+                        break
+                if m[ti, tj]:
+                    break
+    return m
+
+
+def _gram_chunk_size(rows):
+    if rows % 2048 == 0:
+        return 2048
+    if rows % 1024 == 0:
+        return 1024
+    return 256
+
+
+def _span_gpu_programs(Lb, rows, is_pc):
+    """Fused GPU programs for single-chain span_dca: single int8 upload, register span mask, large-chunk Gram, tiled norms + GPU APC."""
     j = J.jax()
     jnp, lax = j.numpy, j.lax
     Db = Lb * Q
     HI = lax.Precision.HIGHEST
-    n_sub = _SPAN_CHUNK // 256
-    _tile_scores, Lp = _make_tile_scores(Lb, is_pc)
+    _tile_scores, tile, Lp, nt = _make_tile_scores(Lb, is_pc)
+    cols = jnp.arange(Lb)[None, :]
+    g_ch = _gram_chunk_size(rows)
 
-    def stats_chunk(codes_b, mask_b, w_b):
-        Ob = (codes_b < GAP).astype(jnp.float32)
-        Wij = jnp.matmul((Ob * w_b[:, None]).T, Ob, precision=HI)
-        Ws_ij = jnp.matmul((mask_b * w_b[:, None]).T, mask_b, precision=HI)
+    def _span_mask_chunk(cb):
+        Ob = (cb < GAP)
+        any_ng = Ob.any(axis=1)
+        first = jnp.argmax(Ob, axis=1)
+        last = Lb - 1 - jnp.argmax(Ob[:, ::-1], axis=1)
+        mb = ((cols >= first[:, None]) & (cols <= last[:, None]) & any_ng[:, None]).astype(jnp.float32)
+        return Ob, mb
 
-        def fstep(fr_a, sub):
-            cb, mb, wb = sub
+    def _finalize_scores(S_raw, C_span, use_apc):
+        S_u = jnp.triu(S_raw[:Lb, :Lb], 1)
+        S_sym = S_u + S_u.T
+
+        def do_apc(S_in):
+            K = jnp.sqrt(jnp.maximum(C_span, jnp.float32(0.0)))
+            den = jnp.maximum(C_span.sum(axis=1), jnp.float32(1e-6))
+            m_i = (S_in * K).sum(axis=1) / den
+            loc = jnp.matmul(C_span, m_i, precision=HI) / den
+            denom = jnp.sqrt(jnp.maximum(jnp.outer(loc, loc), jnp.float32(1e-10)))
+            out = S_in - K * (jnp.outer(m_i, m_i) / denom)
+            return out.at[jnp.arange(Lb), jnp.arange(Lb)].set(jnp.float32(0.0))
+
+        return lax.cond(use_apc, do_apc, lambda x: x, S_sym)
+
+    def prep_all(codes, w_ov, quantile):
+        chunks = (codes.reshape(-1, 256, Lb), w_ov.reshape(-1, 256))
+
+        def wustep(Wu, cw):
+            cb, wb = cw
+            Of = (cb < GAP).astype(jnp.float32)
+            sl_b = Of.sum(axis=1).astype(jnp.int32)
+            oh_l = j.nn.one_hot(sl_b, Lb + 1, dtype=jnp.float32)
+            return Wu + jnp.matmul((oh_l * wb[:, None]).T, Of, precision=HI), None
+
+        W_u = lax.scan(wustep, jnp.zeros((Lb + 1, Lb), jnp.float32), chunks)[0]
+        cw_u = jnp.cumsum(W_u, axis=0)
+        W_i_ov = cw_u[-1]
+        L_q = jnp.where(
+            W_i_ov > 0.0,
+            jnp.argmax(cw_u >= (quantile * W_i_ov)[None, :], axis=0).astype(jnp.float32),
+            jnp.float32(1.0),
+        )
+
+        def ststep(carry, cw):
+            Wij, Ws_ij, fr = carry
+            cb, wb = cw
+            Ob, mb = _span_mask_chunk(cb)
+            Of = Ob.astype(jnp.float32)
+            sl = Of.sum(axis=1)
+            L_dom_m = jnp.matmul(Of, L_q, precision=HI) / jnp.maximum(sl, jnp.float32(1.0))
+            q_m = jnp.where(sl > 0.0, jnp.minimum(jnp.float32(1.0), sl / jnp.maximum(L_dom_m, jnp.float32(1.0))), jnp.float32(0.0))
+            wu = wb * q_m
+            Wij = Wij + jnp.matmul((Of * wu[:, None]).T, Of, precision=HI)
+            Ws_ij = Ws_ij + jnp.matmul((mb * wu[:, None]).T, mb, precision=HI)
             Xb = j.nn.one_hot(cb, Q, dtype=jnp.float32) * mb[:, :, None]
-            return fr_a + jnp.matmul(wb, Xb.reshape(256, Db), precision=HI), None
+            fr = fr + jnp.matmul(wu, Xb.reshape(256, Db), precision=HI)
+            return (Wij, Ws_ij, fr), wu
 
-        fr = lax.scan(fstep, jnp.zeros(Db, jnp.float32),
-                      (codes_b.reshape(n_sub, 256, Lb), mask_b.reshape(n_sub, 256, Lb), w_b.reshape(n_sub, 256)))[0]
-        return Wij, Ws_ij, fr
+        z0 = (jnp.zeros((Lb, Lb), jnp.float32), jnp.zeros((Lb, Lb), jnp.float32), jnp.zeros(Db, jnp.float32))
+        (Wij, Ws_ij, fr), wu_chunks = lax.scan(ststep, z0, chunks)
+        w_use = wu_chunks.reshape(rows)
 
-    def gram_chunk(C_acc, codes_b, mask_b, w_b, f_b, sc_col):
-        def gstep(C_a, sub):
-            cb, mb, wb = sub
+        W_i = jnp.diag(Wij)
+        active = W_i > 0.0
+        W_span = jnp.where(active, jnp.diag(Ws_ij), jnp.float32(0.0))
+        act_f = active.astype(jnp.float32)
+
+        def dstep(invD, cw):
+            cb, wu = cw
+            _, mb = _span_mask_chunk(cb)
+            mk = mb * act_f[None, :]
+            sl_m = mk.sum(axis=1)
+            Dm = jnp.matmul(mk, W_span, precision=HI) / jnp.maximum(sl_m, jnp.float32(1.0))
+            return invD + jnp.matmul(jnp.where(sl_m > 0.5, wu / jnp.maximum(Dm, jnp.float32(1e-12)), jnp.float32(0.0)), mk, precision=HI), None
+
+        invD = lax.scan(dstep, jnp.zeros(Lb, jnp.float32), (codes.reshape(-1, 256, Lb), wu_chunks))[0]
+        W_dom = jnp.where(W_span > 0.0, jnp.maximum(W_span, W_span / jnp.maximum(invD, jnp.float32(1e-12))), jnp.float32(0.0))
+        return w_use, Wij, Ws_ij, fr.reshape(Lb, Q), W_dom
+
+    def solve_direct(codes, w_use, act_f, f_b, sc_col, R_mean, lam_col, C_span, tile_mask, k1, use_apc):
+        chunks = (codes.reshape(-1, g_ch, Lb), w_use.reshape(-1, g_ch))
+        sc_a = sc_col * act_f
+
+        def gstep(C_a, cw):
+            cb, wu = cw
+            _, mb = _span_mask_chunk(cb)
             Xb = j.nn.one_hot(cb, Q, dtype=jnp.float32)
-            Rb = ((jnp.sqrt(wb)[:, None] * sc_col[None, :] * mb)[:, :, None] * (Xb - f_b[None, :, :])).reshape(256, Db)
+            sw = jnp.sqrt(wu)[:, None] * sc_a[None, :] * mb
+            Rb = (sw[:, :, None] * (Xb - f_b[None, :, :])).reshape(g_ch, Db)
             return C_a + jnp.matmul(Rb.T, Rb, precision=HI), None
 
-        return lax.scan(gstep, C_acc,
-                        (codes_b.reshape(n_sub, 256, Lb), mask_b.reshape(n_sub, 256, Lb), w_b.reshape(n_sub, 256)))[0]
-
-    def solve_direct(C_emp, R_mean, lam_col, k1):
+        C_emp = lax.scan(gstep, jnp.zeros((Db, Db), jnp.float32), chunks)[0]
         lam_vec = jnp.repeat(lam_col, Q)
         C_reg = C_emp + jnp.matmul(R_mean.T, R_mean, precision=HI) + jnp.diag(lam_vec)
         Zm = j.scipy.linalg.solve_triangular(jnp.linalg.cholesky(C_reg), jnp.eye(Db, dtype=jnp.float32), lower=True)
         dP = jnp.sum(Zm * Zm, axis=0)
         Zm_p = jnp.pad(Zm, ((0, (-Db) % 256), (0, (Lp - Lb) * Q)))
         dP_p = jnp.pad(dP, (0, (Lp - Lb) * Q), constant_values=1.0)
-        return _tile_scores(Zm_p, dP_p, k1, jnp.bool_(True))
+        S_raw = _tile_scores(Zm_p, dP_p, tile_mask, k1, jnp.bool_(True))
+        return _finalize_scores(S_raw, C_span, use_apc)
 
-    def solve_woodbury(codes_m, mask_m, w_m, f_b, sc_col, R_mean, lam_col, k1):
-        rows_m = codes_m.shape[0]
-        X = j.nn.one_hot(codes_m, Q, dtype=jnp.float32)
-        R_emp = ((jnp.sqrt(w_m)[:, None] * sc_col[None, :] * mask_m)[:, :, None] * (X - f_b[None, :, :])).reshape(rows_m, Db)
+    def solve_woodbury(codes, w_use, act_f, f_b, sc_col, R_mean, lam_col, C_span, tile_mask, k1, use_apc):
+        _, mb = _span_mask_chunk(codes)
+        sw_m = jnp.sqrt(w_use)[:, None] * (sc_col * act_f)[None, :] * mb
+        X = j.nn.one_hot(codes, Q, dtype=jnp.float32)
+        R_emp = (sw_m[:, :, None] * (X - f_b[None, :, :])).reshape(rows, Db)
         R_all = jnp.concatenate([R_emp, R_mean], axis=0)
         r_tot = R_all.shape[0]
         lam_vec = jnp.repeat(lam_col, Q)
@@ -595,9 +747,10 @@ def _span_gpu_programs(Lb, is_pc):
         dP = (1.0 / lam_vec) - jnp.sum(Y * Y, axis=0)
         Y_p = jnp.pad(Y, ((0, (-r_tot) % 256), (0, (Lp - Lb) * Q)))
         dP_p = jnp.pad(dP, (0, (Lp - Lb) * Q), constant_values=1.0)
-        return _tile_scores(Y_p, dP_p, k1, jnp.bool_(False))
+        S_raw = _tile_scores(Y_p, dP_p, tile_mask, k1, jnp.bool_(False))
+        return _finalize_scores(S_raw, C_span, use_apc)
 
-    return stats_chunk, gram_chunk, solve_direct, solve_woodbury
+    return prep_all, solve_direct, solve_woodbury, tile, nt
 
 
 def _span_core_jax(Z, w_ov, c, is_pc, coverage_quantile, dev, use_apc, force_route=None):
@@ -605,94 +758,78 @@ def _span_core_jax(Z, w_ov, c, is_pc, coverage_quantile, dev, use_apc, force_rou
     M, L = Z.shape
     Lb = J.lbucket(L)
     Db = Lb * Q
+    rows = J.rbucket(M)
     f32, i32 = np.float32, np.int32
     put = lambda a: j.device_put(a, dev)
 
-    q_m = _local_coverage_weights(Z, w_ov, quantile=coverage_quantile)
-    w_use = w_ov * q_m
-    mask_np = _span_mask(Z)
-    mask_f = mask_np.astype(f32)
+    # Single int8 H2D upload shared across prep and solve (zero Python chunk loops!)
+    codes = np.full((rows, Lb), Q, np.int8)
+    codes[:M, :L] = Z
+    wv = np.zeros(rows, f32)
+    wv[:M] = w_ov.astype(f32)
+    codes_d, wv_d = put(codes), put(wv)
 
-    stats_chunk, gram_chunk, solve_direct, solve_woodbury = _span_gpu_programs(Lb, is_pc)
-    e_st = J.aot(('sp_st', Lb), stats_chunk,
-                 [((_SPAN_CHUNK, Lb), i32), ((_SPAN_CHUNK, Lb), f32), ((_SPAN_CHUNK,), f32)], dev)
-    Wij_acc = Ws_acc = fr_acc = None
-    for s0 in range(0, M, _SPAN_CHUNK):
-        s1 = min(M, s0 + _SPAN_CHUNK)
-        n = s1 - s0
-        cb = np.full((_SPAN_CHUNK, Lb), Q, i32)
-        cb[:n, :L] = Z[s0:s1]
-        mb = np.zeros((_SPAN_CHUNK, Lb), f32)
-        mb[:n, :L] = mask_f[s0:s1]
-        wb = np.zeros(_SPAN_CHUNK, f32)
-        wb[:n] = w_use[s0:s1]
-        wij, wsij, fr = e_st(put(cb), put(mb), put(wb))
-        Wij_acc = wij if Wij_acc is None else Wij_acc + wij
-        Ws_acc = wsij if Ws_acc is None else Ws_acc + wsij
-        fr_acc = fr if fr_acc is None else fr_acc + fr
+    prep_all, solve_direct, solve_woodbury, tile, nt = _span_gpu_programs(Lb, rows, is_pc)
+    e_pr = J.aot(('sp_prep_v4', Lb, rows), prep_all,
+                 [((rows, Lb), np.int8), ((rows,), f32), ((), f32)], dev)
+    w_use_d, Wij_d, Ws_d, fr_d, W_dom_d = e_pr(codes_d, wv_d, put(f32(coverage_quantile)))
 
-    W_ij = np.asarray(Wij_acc, dtype=np.float64)[:L, :L]
-    W_span_ij = np.asarray(Ws_acc, dtype=np.float64)[:L, :L]
-    fr_np = np.asarray(fr_acc, dtype=np.float64).reshape(Lb, Q)[:L]
+    W_ij = np.asarray(Wij_d, dtype=np.float64)[:L, :L]
+    W_span_ij = np.asarray(Ws_d, dtype=np.float64)[:L, :L]
+    fr_np = np.asarray(fr_d, dtype=np.float64)[:L, :]
+    W_dom = np.asarray(W_dom_d, dtype=np.float64)[:L]
 
-    t = _prepare_domain_terms(mask_np, w_use, W_ij, W_span_ij, fr_np, c)
-    if int(t['active'].sum()) < 2:
-        return np.zeros((L, L), dtype=np.float64), t['W_med'], t['W_i']
+    W_i = np.diag(W_ij).copy()
+    active = W_i > 0.0
+    pos = W_i[W_i >= 1.0]
+    W_med = float(np.median(pos)) if len(pos) else max(float(np.asarray(w_use_d, dtype=np.float64).sum()), 1.0)
+    if int(active.sum()) < 2:
+        return np.zeros((L, L), dtype=np.float64), W_med, W_i
 
-    U_pf = t['U_pf']
+    W_span = np.where(active, np.diag(W_span_ij), 0.0)
+    W_span_eff = np.where(np.outer(active, active), W_span_ij, 0.0)
+    f_L = np.where(active[:, None], fr_np / np.maximum(W_span[:, None], 1e-12), 0.0)
+    C_occ = np.where(np.outer(active, active), W_ij / np.sqrt(np.maximum(np.outer(W_i, W_i), 1e-12)), 0.0)
+    np.fill_diagonal(C_occ, 0.0)
+    C_span = W_span_eff / np.sqrt(np.maximum(np.outer(W_span, W_span), 1e-12))
+    np.fill_diagonal(C_span, 0.0)
+    S_span = W_span_eff / np.sqrt(np.maximum(np.outer(W_dom, W_dom), 1e-12))
+    U_pf = _pf_per_comp_basis(C_occ, S_span, thresh=0.15, max_k=_MAX_PF_MODES, dev=dev)
+
+    lam_L = np.where(active, np.maximum(c / np.sqrt(np.maximum(W_i, 1.0)), 1e-4), 1.0)
+    pi_L = (Q * lam_L) / (1.0 + Q * lam_L)
+    sc_L = np.where(active & (W_span > 0.0), 1.0 / np.sqrt(np.maximum(W_dom, 1e-12)), 0.0)
+    v_L = np.where(active[:, None], (f_L - (1.0 / Q)) * np.sqrt(pi_L)[:, None], 0.0)
+
     K_b = U_pf.shape[0]
-    f_pad = np.zeros((Lb, Q), f32)
-    f_pad[:L] = t['f_L'].astype(f32)
-    sc_pad = np.zeros(Lb, f32)
-    sc_pad[:L] = t['sc_L'].astype(f32)
-    lam_pad = np.ones(Lb, f32)
-    lam_pad[:L] = t['lam_L'].astype(f32)
+    act_pad = np.zeros(Lb, f32); act_pad[:L] = active.astype(f32)
+    f_pad = np.zeros((Lb, Q), f32); f_pad[:L] = f_L.astype(f32)
+    sc_pad = np.zeros(Lb, f32); sc_pad[:L] = sc_L.astype(f32)
+    lam_pad = np.ones(Lb, f32); lam_pad[:L] = lam_L.astype(f32)
     R_m_pad = np.zeros((_MAX_PF_MODES, Lb, Q), f32)
-    R_m_pad[:K_b, :L, :] = U_pf[:, :, None] * t['v_L'].astype(f32)[None, :, :]
-    mask_act = (mask_np & t['active'][None, :]).astype(f32)
+    R_m_pad[:K_b, :L, :] = U_pf[:, :, None] * v_L.astype(f32)[None, :, :]
+    C_sp_pad = np.zeros((Lb, Lb), f32); C_sp_pad[:L, :L] = C_span.astype(f32)
+    tmask = _real_tile_mask(L, tile, nt)
 
+    specs = [
+        ((rows, Lb), np.int8), ((rows,), f32), ((Lb,), f32), ((Lb, Q), f32), ((Lb,), f32),
+        ((_MAX_PF_MODES, Db), f32), ((Lb,), f32), ((Lb, Lb), f32), ((nt, nt), np.bool_),
+        ((), i32), ((), np.bool_),
+    ]
     route = _span_route(M, L, K_b, force_route=force_route)
     if route == 'direct':
-        e_gr = J.aot(('sp_gr', Lb), gram_chunk,
-                     [((Db, Db), f32), ((_SPAN_CHUNK, Lb), i32), ((_SPAN_CHUNK, Lb), f32),
-                      ((_SPAN_CHUNK,), f32), ((Lb, Q), f32), ((Lb,), f32)], dev)
-        e_sv = J.aot(('sp_sd', Lb, int(is_pc)), solve_direct,
-                     [((Db, Db), f32), ((_MAX_PF_MODES, Db), f32), ((Lb,), f32), ((), i32)], dev)
-        f_d, sc_d = put(f_pad), put(sc_pad)
-        C_emp = put(np.zeros((Db, Db), f32))
-        for s0 in range(0, M, _SPAN_CHUNK):
-            s1 = min(M, s0 + _SPAN_CHUNK)
-            n = s1 - s0
-            cb = np.full((_SPAN_CHUNK, Lb), Q, i32)
-            cb[:n, :L] = Z[s0:s1]
-            mb = np.zeros((_SPAN_CHUNK, Lb), f32)
-            mb[:n, :L] = mask_act[s0:s1]
-            wb = np.zeros(_SPAN_CHUNK, f32)
-            wb[:n] = w_use[s0:s1]
-            C_emp = e_gr(C_emp, put(cb), put(mb), put(wb), f_d, sc_d)
+        e_sv = J.aot(('sp_dir_v4', Lb, rows, int(is_pc)), solve_direct, specs, dev)
         k1 = -(-(L * Q) // 256)
-        S_d = e_sv(C_emp, put(R_m_pad.reshape(_MAX_PF_MODES, Db)), put(lam_pad), put(i32(k1)))
     else:
-        rows_m = J.rbucket(M)
-        e_wb = J.aot(('sp_sw', Lb, rows_m, int(is_pc)), solve_woodbury,
-                     [((rows_m, Lb), i32), ((rows_m, Lb), f32), ((rows_m,), f32),
-                      ((Lb, Q), f32), ((Lb,), f32), ((_MAX_PF_MODES, Db), f32), ((Lb,), f32), ((), i32)], dev)
-        cm = np.full((rows_m, Lb), Q, i32)
-        cm[:M, :L] = Z
-        mm = np.zeros((rows_m, Lb), f32)
-        mm[:M, :L] = mask_act
-        wm = np.zeros(rows_m, f32)
-        wm[:M] = w_use
-        k1 = -(-(rows_m + _MAX_PF_MODES) // 256)
-        S_d = e_wb(put(cm), put(mm), put(wm), put(f_pad), put(sc_pad),
-                   put(R_m_pad.reshape(_MAX_PF_MODES, Db)), put(lam_pad), put(i32(k1)))
+        e_sv = J.aot(('sp_wb_v4', Lb, rows, int(is_pc)), solve_woodbury, specs, dev)
+        k1 = -(-(rows + K_b) // 256)
 
+    S_d = e_sv(codes_d, w_use_d, put(act_pad), put(f_pad), put(sc_pad),
+               put(R_m_pad.reshape(_MAX_PF_MODES, Db)), put(lam_pad), put(C_sp_pad),
+               put(tmask), put(i32(k1)), put(np.bool_(use_apc)))
     S = np.asarray(S_d, dtype=np.float64)[:L, :L]
-    S = np.triu(S, 1)
-    S = S + S.T
-    if use_apc:
-        S = apc_sqrt(S, t['C_span'])
-    return S, t['W_med'], t['W_i']
+    np.fill_diagonal(S, 0.0)
+    return S, W_med, W_i
 
 
 def _span_core(Z, w_raw, c, is_pc, threshold, min_ov, coverage_quantile, dev, use_apc, force_route=None):
@@ -852,96 +989,162 @@ def _mc_chunk_w(Z_b, mask_b, w_ov_b, q_mk_b, sls):
     return w_col, np.sqrt(w_occ), np.sqrt(w_col)
 
 
-def _mc_gpu_programs(Lb, P_b, is_pc):
+def _mc_gpu_programs(Lb, rows, K_b, P_b, is_pc):
+    """Single-upload GPU programs for Tier-2 multichain span_dca: vectorized K_b (zero chain loops), split prep/solve for fast compile, large-chunk Gram."""
     j = J.jax()
     jnp, lax = j.numpy, j.lax
     Db = Lb * Q
     HI = lax.Precision.HIGHEST
-    n_sub = _SPAN_CHUNK // 256
-    _tile_scores, Lp = _make_tile_scores(Lb, is_pc)
+    _tile_scores, tile, Lp, nt = _make_tile_scores(Lb, is_pc)
+    cols = jnp.arange(Lb)[None, None, :]
+    g_ch = _gram_chunk_size(rows)
 
-    def mc_stats_chunk(sw_occ_b, sw_col_b):
-        def sstep(acc, sub):
-            wo, wc = sub
-            return (acc[0] + jnp.matmul(wo.T, wo, precision=HI),
-                    acc[1] + jnp.matmul(wc.T, wc, precision=HI)), None
+    def _chunk_mask_and_q(cb, ch_mat, ch_mat_f, L_q):
+        Ob = (cb < GAP)                                         # (B, Lb)
+        Ok = Ob[:, None, :] & ch_mat[None, :, :]                # (B, K_b, Lb)
+        any_k = Ok.any(axis=2)                                  # (B, K_b)
+        first_k = jnp.argmax(Ok, axis=2)                        # (B, K_b)
+        last_k = Lb - 1 - jnp.argmax(Ok[:, :, ::-1], axis=2)    # (B, K_b)
+        mk_k = (cols >= first_k[:, :, None]) & (cols <= last_k[:, :, None]) & any_k[:, :, None]
+        mask_b = mk_k.any(axis=1)                               # (B, Lb)
+        Ok_f = Ok.astype(jnp.float32)
+        sl_k = Ok_f.sum(axis=2)                                 # (B, K_b)
+        L_dom_k = jnp.matmul(Ok_f.reshape(-1, Lb), L_q, precision=HI).reshape(-1, K_b) / jnp.maximum(sl_k, jnp.float32(1.0))
+        q_k = jnp.where(sl_k > 0.0, jnp.minimum(jnp.float32(1.0), sl_k / jnp.maximum(L_dom_k, jnp.float32(1.0))), jnp.float32(0.0))
+        q_col = jnp.matmul(q_k, ch_mat_f, precision=HI)         # (B, Lb)
+        return Ob, mask_b, mk_k, q_k, q_col
 
-        z0 = (jnp.zeros((Lb, Lb), jnp.float32), jnp.zeros((Lb, Lb), jnp.float32))
-        return lax.scan(sstep, z0, (sw_occ_b.reshape(n_sub, 256, Lb), sw_col_b.reshape(n_sub, 256, Lb)))[0]
+    def mc_prep(codes, w_ov, pat_id, chain_id, c_prior, quantile):
+        chunks_cw = (codes.reshape(-1, 256, Lb), w_ov.reshape(-1, 256))
+        chunks_cwp = (codes.reshape(-1, 256, Lb), w_ov.reshape(-1, 256), pat_id.reshape(-1, 256))
+        ch_mat = (chain_id[None, :] == jnp.arange(K_b, dtype=jnp.int32)[:, None])
+        ch_mat_f = ch_mat.astype(jnp.float32)
 
-    def mc_gram_chunk(C_acc, codes_b, sw_b, f_b):
-        def gstep(C_a, sub):
-            cb, sb = sub
+        def wustep(Wu, cw):
+            cb, wb = cw
+            Ok_f = ((cb < GAP)[:, None, :] & ch_mat[None, :, :]).astype(jnp.float32)
+            sl_k = Ok_f.sum(axis=2).astype(jnp.int32)
+            oh_w = (j.nn.one_hot(sl_k, Lb + 1, dtype=jnp.float32) * wb[:, None, None]).reshape(256 * K_b, Lb + 1)
+            return Wu + jnp.matmul(oh_w.T, Ok_f.reshape(256 * K_b, Lb), precision=HI), None
+
+        W_u = lax.scan(wustep, jnp.zeros((Lb + 1, Lb), jnp.float32), chunks_cw)[0]
+        cw_u = jnp.cumsum(W_u, axis=0)
+        W_i_ov = cw_u[-1]
+        L_q = jnp.where(
+            W_i_ov > 0.0,
+            jnp.argmax(cw_u >= (quantile * W_i_ov)[None, :], axis=0).astype(jnp.float32),
+            jnp.float32(1.0),
+        )
+
+        def ststep(carry, cwp):
+            Wij, Ws_ij, frp = carry
+            cb, wb, pb = cwp
+            Ob, mask_b, _, _, q_col = _chunk_mask_and_q(cb, ch_mat, ch_mat_f, L_q)
+            w_occ = (wb[:, None] * q_col) * Ob.astype(jnp.float32)
+            w_col = (wb[:, None] * q_col) * mask_b.astype(jnp.float32)
+            sw_o = jnp.sqrt(w_occ)
+            sw_c = jnp.sqrt(w_col)
+            Wij = Wij + jnp.matmul(sw_o.T, sw_o, precision=HI)
+            Ws_ij = Ws_ij + jnp.matmul(sw_c.T, sw_c, precision=HI)
             Xb = j.nn.one_hot(cb, Q, dtype=jnp.float32)
-            Rb = (sb[:, :, None] * (Xb - f_b[None, :, :])).reshape(256, Db)
+            wx = w_col[:, :, None] * Xb
+            if P_b == 1:
+                frp = frp + wx.sum(axis=0, keepdims=True).reshape(1, Db)
+            else:
+                p_oh = j.nn.one_hot(pb, P_b, dtype=jnp.float32)
+                frp = frp + jnp.matmul(p_oh.T, wx.reshape(256, Db), precision=HI)
+            return (Wij, Ws_ij, frp), None
+
+        z0 = (jnp.zeros((Lb, Lb), jnp.float32), jnp.zeros((Lb, Lb), jnp.float32), jnp.zeros((P_b, Db), jnp.float32))
+        (Wij, Ws_ij, frp), _ = lax.scan(ststep, z0, chunks_cwp)
+
+        # Derive Wsp from frp.sum(-1) and guard frp3 == denom so XLA's rcp hoisting cannot turn x/x into 0.99999994 on conserved columns
+        frp3 = frp.reshape(P_b, Lb, Q)
+        Wsp = frp3.sum(axis=-1)
+        denom = jnp.maximum(Wsp[:, :, None], jnp.float32(1e-12))
+        f_pats = jnp.where(
+            Wsp[:, :, None] > jnp.float32(1e-12),
+            jnp.where(frp3 == denom, jnp.float32(1.0), frp3 / denom),
+            jnp.float32(0.0),
+        )
+        W_i = jnp.diag(Wij)
+        active = W_i > 0.0
+        W_span = jnp.where(active, jnp.diag(Ws_ij), jnp.float32(0.0))
+
+        def dstep(invD, cw):
+            cb, wb = cw
+            _, _, mk_k, q_k, _ = _chunk_mask_and_q(cb, ch_mat, ch_mat_f, L_q)
+            mk_a = (mk_k & active[None, None, :]).astype(jnp.float32).reshape(256 * K_b, Lb)
+            sl_m = mk_a.sum(axis=1)
+            Dm = jnp.matmul(mk_a, W_span, precision=HI) / jnp.maximum(sl_m, jnp.float32(1.0))
+            wk = (wb[:, None] * q_k).reshape(256 * K_b)
+            coef = jnp.where(sl_m > 0.5, wk / jnp.maximum(Dm, jnp.float32(1e-12)), jnp.float32(0.0))
+            return invD + jnp.matmul(coef, mk_a, precision=HI), None
+
+        invD = lax.scan(dstep, jnp.zeros(Lb, jnp.float32), chunks_cw)[0]
+        W_dom = jnp.where(W_span > 0.0, jnp.maximum(W_span, W_span / jnp.maximum(invD, jnp.float32(1e-12))), jnp.float32(0.0))
+        lam_L = jnp.where(active, jnp.maximum(c_prior / jnp.sqrt(jnp.maximum(W_i, jnp.float32(1.0))), jnp.float32(1e-4)), jnp.float32(1.0))
+        sc_act = jnp.where(active & (W_span > 0.0), jnp.float32(1.0) / jnp.sqrt(jnp.maximum(W_dom, jnp.float32(1e-12))), jnp.float32(0.0))
+        return L_q, Wij, Ws_ij, f_pats, lam_L, sc_act
+
+    def mc_direct(codes, w_ov, pat_id, chain_id, L_q, f_pats, lam_L, sc_act, tile_mask, k1):
+        ch_mat = (chain_id[None, :] == jnp.arange(K_b, dtype=jnp.int32)[:, None])
+        ch_mat_f = ch_mat.astype(jnp.float32)
+        chunks = (codes.reshape(-1, g_ch, Lb), w_ov.reshape(-1, g_ch), pat_id.reshape(-1, g_ch))
+
+        def gstep(C_a, cwp):
+            cb, wb, pb = cwp
+            _, mask_b, _, _, q_col = _chunk_mask_and_q(cb, ch_mat, ch_mat_f, L_q)
+            sw_b = jnp.sqrt((wb[:, None] * q_col) * mask_b.astype(jnp.float32)) * sc_act[None, :]
+            Xb = j.nn.one_hot(cb, Q, dtype=jnp.float32)
+            f_row = f_pats[0][None, :, :] if P_b == 1 else f_pats[pb]
+            Rb = (sw_b[:, :, None] * (Xb - f_row)).reshape(g_ch, Db)
             return C_a + jnp.matmul(Rb.T, Rb, precision=HI), None
 
-        return lax.scan(gstep, C_acc, (codes_b.reshape(n_sub, 256, Lb), sw_b.reshape(n_sub, 256, Lb)))[0]
-
-    def mc_solve_direct(C_emp, lam_col, k1):
-        lam_vec = jnp.repeat(lam_col, Q)
+        C_emp = lax.scan(gstep, jnp.zeros((Db, Db), jnp.float32), chunks)[0]
+        lam_vec = jnp.repeat(lam_L, Q)
         C_reg = C_emp + jnp.diag(lam_vec)
         Zm = j.scipy.linalg.solve_triangular(jnp.linalg.cholesky(C_reg), jnp.eye(Db, dtype=jnp.float32), lower=True)
         dP = jnp.sum(Zm * Zm, axis=0)
         Zm_p = jnp.pad(Zm, ((0, (-Db) % 256), (0, (Lp - Lb) * Q)))
         dP_p = jnp.pad(dP, (0, (Lp - Lb) * Q), constant_values=1.0)
-        return _tile_scores(Zm_p, dP_p, k1, jnp.bool_(True))
+        return _tile_scores(Zm_p, dP_p, tile_mask, k1, jnp.bool_(True))[:Lb, :Lb]
 
-    def mc_solve_woodbury(codes_m, sw_m, pat_id, f_pats, lam_col, k1):
-        rows_m = codes_m.shape[0]
-        X = j.nn.one_hot(codes_m, Q, dtype=jnp.float32)
+    def mc_woodbury(codes, w_ov, pat_id, chain_id, L_q, f_pats, lam_L, sc_act, tile_mask, k1):
+        ch_mat = (chain_id[None, :] == jnp.arange(K_b, dtype=jnp.int32)[:, None])
+        ch_mat_f = ch_mat.astype(jnp.float32)
+        _, mask_b, _, _, q_col = _chunk_mask_and_q(codes, ch_mat, ch_mat_f, L_q)
+        sw_m = jnp.sqrt((w_ov[:, None] * q_col) * mask_b.astype(jnp.float32)) * sc_act[None, :]
+        X = j.nn.one_hot(codes, Q, dtype=jnp.float32)
         f_row = f_pats[0][None, :, :] if P_b == 1 else f_pats[pat_id]
-        R = (sw_m[:, :, None] * (X - f_row)).reshape(rows_m, Db)
-        lam_vec = jnp.repeat(lam_col, Q)
+        R = (sw_m[:, :, None] * (X - f_row)).reshape(rows, Db)
+        lam_vec = jnp.repeat(lam_L, Q)
         RA = R / lam_vec[None, :]
-        Gmat = jnp.matmul(RA, R.T, precision=HI) + jnp.eye(rows_m, dtype=jnp.float32)
+        Gmat = jnp.matmul(RA, R.T, precision=HI) + jnp.eye(rows, dtype=jnp.float32)
         Y = j.scipy.linalg.solve_triangular(jnp.linalg.cholesky(Gmat), RA, lower=True)
         dP = (1.0 / lam_vec) - jnp.sum(Y * Y, axis=0)
-        Y_p = jnp.pad(Y, ((0, (-rows_m) % 256), (0, (Lp - Lb) * Q)))
+        Y_p = jnp.pad(Y, ((0, (-rows) % 256), (0, (Lp - Lb) * Q)))
         dP_p = jnp.pad(dP, (0, (Lp - Lb) * Q), constant_values=1.0)
-        return _tile_scores(Y_p, dP_p, k1, jnp.bool_(False))
+        return _tile_scores(Y_p, dP_p, tile_mask, k1, jnp.bool_(False))[:Lb, :Lb]
 
-    return mc_stats_chunk, mc_gram_chunk, mc_solve_direct, mc_solve_woodbury
+    return mc_prep, mc_direct, mc_woodbury, tile, nt
 
 
-def _paired_prepare(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile, dev, use_gpu_stats):
-    """Compute per-chain span masks, coverage weights, W_ij, C_span, lam_L, sc_act, and per-pattern means f_pats."""
+def _paired_prepare_cpu(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile):
+    """CPU prep: per-chain span masks, coverage weights, W_ij, C_span, lam_L, sc_act, and per-pattern means f_pats."""
     M, L = Z_p.shape
     mask_np = _span_mask_chains(Z_p, sls)
     q_mk = _local_cov_weights_chains(Z_p, w_ov, sls, quantile=coverage_quantile)
 
-    if use_gpu_stats:
-        j = J.jax()
-        Lb = J.lbucket(L)
-        f32 = np.float32
-        put = lambda a: j.device_put(a, dev)
-        mc_stats_chunk, _, _, _ = _mc_gpu_programs(Lb, 1, True)
-        e_st = J.aot(('mc_st', Lb), mc_stats_chunk,
-                     [((_SPAN_CHUNK, Lb), f32), ((_SPAN_CHUNK, Lb), f32)], dev)
-        Wij_acc = Ws_acc = None
-        for s0 in range(0, M, _SPAN_CHUNK):
-            s1 = min(M, s0 + _SPAN_CHUNK)
-            n = s1 - s0
-            _, sw_o, sw_c = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
-            ob = np.zeros((_SPAN_CHUNK, Lb), f32)
-            ob[:n, :L] = sw_o.astype(f32)
-            cb = np.zeros((_SPAN_CHUNK, Lb), f32)
-            cb[:n, :L] = sw_c.astype(f32)
-            wij, wsij = e_st(put(ob), put(cb))
-            Wij_acc = wij if Wij_acc is None else Wij_acc + wij
-            Ws_acc = wsij if Ws_acc is None else Ws_acc + wsij
-        W_ij = np.asarray(Wij_acc, dtype=np.float64)[:L, :L]
-        W_span_ij = np.asarray(Ws_acc, dtype=np.float64)[:L, :L]
-    else:
-        W_ij = np.zeros((L, L), dtype=np.float64)
-        W_span_ij = np.zeros((L, L), dtype=np.float64)
-        for s0 in range(0, M, _SPAN_CHUNK):
-            s1 = min(M, s0 + _SPAN_CHUNK)
-            _, sw_o, sw_c = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
-            sw_o32 = sw_o.astype(np.float32)
-            sw_c32 = sw_c.astype(np.float32)
-            W_ij += (sw_o32.T @ sw_o32).astype(np.float64)
-            W_span_ij += (sw_c32.T @ sw_c32).astype(np.float64)
+    W_ij = np.zeros((L, L), dtype=np.float64)
+    W_span_ij = np.zeros((L, L), dtype=np.float64)
+    for s0 in range(0, M, _SPAN_CHUNK):
+        s1 = min(M, s0 + _SPAN_CHUNK)
+        _, sw_o, sw_c = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
+        sw_o32 = sw_o.astype(np.float32)
+        sw_c32 = sw_c.astype(np.float32)
+        W_ij += (sw_o32.T @ sw_o32).astype(np.float64)
+        W_span_ij += (sw_c32.T @ sw_c32).astype(np.float64)
 
     W_i = np.diag(W_ij).copy()
     active = W_i > 0.0
@@ -970,20 +1173,20 @@ def _paired_prepare(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quan
 
     n_pats = len(uniq_pats)
     f_pats = np.zeros((n_pats, L, Q), dtype=np.float64)
-    col_ar = np.arange(L)
+    col_off = (np.arange(L, dtype=np.int64) * Q)[None, :]
     for pi, pat in enumerate(uniq_pats):
         if not pat.any():
             continue
         rp = np.flatnonzero(pat_inv == pi)
-        Wsp = np.zeros(L, dtype=np.float64)
-        frp = np.zeros((L, Q), dtype=np.float64)
+        frp = np.zeros(L * Q, dtype=np.float64)
         for s0 in range(0, len(rp), _SPAN_CHUNK):
             idx = rp[s0:min(len(rp), s0 + _SPAN_CHUNK)]
             Zb = Z_p[idx].astype(np.int64)
             wc, _, _ = _mc_chunk_w(Z_p[idx], mask_np[idx], w_ov[idx], q_mk[idx], sls)
-            Wsp += wc.sum(axis=0)
-            np.add.at(frp, (np.broadcast_to(col_ar, Zb.shape), Zb), wc)
-        f_pats[pi] = np.where(Wsp[:, None] > 1e-12, frp / np.maximum(Wsp[:, None], 1e-12), 0.0)
+            frp += np.bincount((col_off + Zb).ravel(), weights=wc.ravel(), minlength=L * Q)
+        frp2 = frp.reshape(L, Q)
+        Wsp = frp2.sum(axis=-1)
+        f_pats[pi] = np.where(Wsp[:, None] > 1e-12, frp2 / np.maximum(Wsp[:, None], 1e-12), 0.0)
 
     return dict(
         mask_np=mask_np, q_mk=q_mk, W_ij=W_ij, W_i=W_i, active=active,
@@ -1013,8 +1216,8 @@ def _paired_core_cpu(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, is_pc, cover
 
     M, L = Z_p.shape
     D = L * Q
-    p = prep if prep is not None else _paired_prepare(
-        Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile, None, use_gpu_stats=False,
+    p = prep if prep is not None else _paired_prepare_cpu(
+        Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile,
     )
     if int(p['active'].sum()) < 2:
         return np.zeros((L, L), dtype=np.float64), p['W_ij']
@@ -1082,71 +1285,59 @@ def _paired_core_jax(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, is_pc, cover
                      force_route=None, active_pairs=None):
     j = J.jax()
     M, L = Z_p.shape
+    K = len(chains)
     Lb = J.lbucket(L)
-    Db = Lb * Q
+    rows = J.rbucket(M)
+    K_b = max(2, 1 << (K - 1).bit_length())
+    n_pats = len(uniq_pats)
+    P_b = 1 if n_pats <= 1 else (1 << (n_pats - 1).bit_length())
     f32, i32 = np.float32, np.int32
     put = lambda a: j.device_put(a, dev)
 
-    p = _paired_prepare(Z_p, chains, sls, w_ov, uniq_pats, pat_inv, c, coverage_quantile, dev, use_gpu_stats=True)
-    if int(p['active'].sum()) < 2:
-        return np.zeros((L, L), dtype=np.float64), p['W_ij']
+    mc_prep, mc_direct, mc_woodbury, tile, nt = _mc_gpu_programs(Lb, rows, K_b, P_b, is_pc)
+    codes = np.full((rows, Lb), Q, np.int8)
+    codes[:M, :L] = Z_p
+    wv = np.zeros(rows, f32)
+    wv[:M] = w_ov.astype(f32)
+    pid = np.zeros(rows, i32)
+    pid[:M] = pat_inv.astype(i32)
+    cid = np.full(Lb, K_b, i32)
+    for k, sl in enumerate(sls):
+        cid[sl] = k
+    tmask = _inter_tile_mask(L, sls, tile, nt, active_pairs=active_pairs)
 
-    mask_np, q_mk = p['mask_np'], p['q_mk']
-    sc_act = p['sc_act']
-    lam_pad = np.ones(Lb, f32)
-    lam_pad[:L] = p['lam_L'].astype(f32)
-    n_pats = len(uniq_pats)
-    P_b = 1 if n_pats <= 1 else (1 << (n_pats - 1).bit_length())
-    _, mc_gram_chunk, mc_solve_direct, mc_solve_woodbury = _mc_gpu_programs(Lb, P_b, is_pc)
+    codes_d, wv_d, pid_d, cid_d = put(codes), put(wv), put(pid), put(cid)
+    prep_specs = [((rows, Lb), np.int8), ((rows,), f32), ((rows,), i32), ((Lb,), i32), ((), f32), ((), f32)]
+    e_pr = J.aot(('mc_prep_v4', Lb, rows, K_b, P_b), mc_prep, prep_specs, dev)
+    L_q_d, Wij_d, Ws_d, f_pats_d, lam_L_d, sc_act_d = e_pr(
+        codes_d, wv_d, pid_d, cid_d, put(f32(c)), put(f32(coverage_quantile)),
+    )
 
+    solve_specs = [
+        ((rows, Lb), np.int8), ((rows,), f32), ((rows,), i32), ((Lb,), i32),
+        ((Lb,), f32), ((P_b, Lb, Q), f32), ((Lb,), f32), ((Lb,), f32),
+        ((nt, nt), np.bool_), ((), i32),
+    ]
     route = _span_route(M, L, 0, force_route=force_route)
     if route == 'direct':
-        e_gr = J.aot(('mc_gr', Lb), mc_gram_chunk,
-                     [((Db, Db), f32), ((_SPAN_CHUNK, Lb), i32), ((_SPAN_CHUNK, Lb), f32), ((Lb, Q), f32)], dev)
-        e_sv = J.aot(('mc_sd', Lb, int(is_pc)), mc_solve_direct,
-                     [((Db, Db), f32), ((Lb,), f32), ((), i32)], dev)
-        C_emp = put(np.zeros((Db, Db), f32))
-        for pi, pat in enumerate(uniq_pats):
-            if not pat.any():
-                continue
-            rp = np.flatnonzero(pat_inv == pi)
-            f_pad = np.zeros((Lb, Q), f32)
-            f_pad[:L] = p['f_pats'][pi].astype(f32)
-            f_d = put(f_pad)
-            for s0 in range(0, len(rp), _SPAN_CHUNK):
-                idx = rp[s0:min(len(rp), s0 + _SPAN_CHUNK)]
-                n = len(idx)
-                _, _, sw_col = _mc_chunk_w(Z_p[idx], mask_np[idx], w_ov[idx], q_mk[idx], sls)
-                cb = np.full((_SPAN_CHUNK, Lb), Q, i32)
-                cb[:n, :L] = Z_p[idx]
-                swb = np.zeros((_SPAN_CHUNK, Lb), f32)
-                swb[:n, :L] = (sw_col * sc_act[None, :]).astype(f32)
-                C_emp = e_gr(C_emp, put(cb), put(swb), f_d)
+        e_sv = J.aot(('mc_dir_v4', Lb, rows, K_b, P_b, int(is_pc)), mc_direct, solve_specs, dev)
         k1 = -(-(L * Q) // 256)
-        S_d = e_sv(C_emp, put(lam_pad), put(i32(k1)))
     else:
-        rows_m = J.rbucket(M)
-        e_wb = J.aot(('mc_sw', Lb, rows_m, P_b, int(is_pc)), mc_solve_woodbury,
-                     [((rows_m, Lb), i32), ((rows_m, Lb), f32), ((rows_m,), i32),
-                      ((P_b, Lb, Q), f32), ((Lb,), f32), ((), i32)], dev)
-        cm = np.full((rows_m, Lb), Q, i32)
-        cm[:M, :L] = Z_p
-        swm = np.zeros((rows_m, Lb), f32)
-        for s0 in range(0, M, _SPAN_CHUNK):
-            s1 = min(M, s0 + _SPAN_CHUNK)
-            _, _, sw_col = _mc_chunk_w(Z_p[s0:s1], mask_np[s0:s1], w_ov[s0:s1], q_mk[s0:s1], sls)
-            swm[s0:s1, :L] = (sw_col * sc_act[None, :]).astype(f32)
-        pid = np.zeros(rows_m, i32)
-        pid[:M] = pat_inv.astype(i32)
-        fp_pad = np.zeros((P_b, Lb, Q), f32)
-        fp_pad[:n_pats, :L, :] = p['f_pats'].astype(f32)
+        e_sv = J.aot(('mc_wb_v4', Lb, rows, K_b, P_b, int(is_pc)), mc_woodbury, solve_specs, dev)
         k1 = -(-M // 256)
-        S_d = e_wb(put(cm), put(swm), put(pid), put(fp_pad), put(lam_pad), put(i32(k1)))
 
+    S_d = e_sv(codes_d, wv_d, pid_d, cid_d, L_q_d, f_pats_d, lam_L_d, sc_act_d, put(tmask), put(i32(k1)))
     S_raw = np.asarray(S_d, dtype=np.float64)[:L, :L]
     S_raw = np.triu(S_raw, 1)
     S_raw = S_raw + S_raw.T
-    return _paired_postprocess(S_raw, p['C_span'], chains, sls, use_apc, active_pairs=active_pairs), p['W_ij']
+    W_ij = np.asarray(Wij_d, dtype=np.float64)[:L, :L]
+    W_span_ij = np.asarray(Ws_d, dtype=np.float64)[:L, :L]
+    active = np.diag(W_ij) > 0.0
+    W_span = np.where(active, np.diag(W_span_ij), 0.0)
+    W_span_eff = np.where(np.outer(active, active), W_span_ij, 0.0)
+    C_span = W_span_eff / np.sqrt(np.maximum(np.outer(W_span, W_span), 1e-12))
+    np.fill_diagonal(C_span, 0.0)
+    return _paired_postprocess(S_raw, C_span, chains, sls, use_apc, active_pairs=active_pairs), W_ij
 
 
 def _is_oom(exc):

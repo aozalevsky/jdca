@@ -5,7 +5,7 @@ from .ridge import humphreys_dca, ridge_dca
 from .span import SpanDCA, apc_block, apc_rect, apc_sqrt, block_zscore, span_dca
 from .weights import identity_counts, mean_identity, overlap_counts, overlap_weights, sequence_weights
 
-__version__ = '0.2.1'
+__version__ = '0.2.2'
 
 
 def ranking(scores, min_separation=5, chains=None):

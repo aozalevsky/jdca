@@ -272,7 +272,7 @@ def _overlap_counts_gpu(Z, threshold, min_ov, dev):
     supp = [O_ord[i * B:min((i + 1) * B, M)].any(axis=0) for i in range(nblk)]
 
     i32 = np.int32
-    codes = np.full((nblk * B, Lk), Q, i32)
+    codes = np.full((nblk * B, Lk), Q, np.int8)
     codes[:M, :L] = Z[order]
     lr = np.zeros(nblk * B, i32)
     lr[:M] = len_row[order]
@@ -284,7 +284,7 @@ def _overlap_counts_gpu(Z, threshold, min_ov, dev):
     ov_vals = np.arange(L + 1, dtype=np.float64)
     lut[:L + 1] = np.ceil(float(threshold) * np.maximum(ov_vals, 1.0) - 1e-5).astype(i32)
 
-    e_enc = J.aot(('ov_enc', B, Lk), _ov_encode(B, Lk), [((B, Lk), i32)], dev)
+    e_enc = J.aot(('ov_enc_i8', B, Lk), _ov_encode(B, Lk), [((B, Lk), np.int8)], dev)
     spec_oh, spec_o = ((B, Lk * s), np.int8), ((B, Lk), np.int8)
     e_pr = J.aot(('ov_hits', B, Lk), _ov_pair(),
                  [spec_oh, spec_o, spec_oh, spec_o, ((B,), i32), ((B,), i32), ((B,), np.bool_), ((B,), np.bool_),
