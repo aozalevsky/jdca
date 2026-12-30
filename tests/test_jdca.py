@@ -851,6 +851,140 @@ def test_apc_rect_block_zscore_and_ranking():
     assert (8, 9) not in set(zip(i_mc, j_mc)) and (0, 6) in set(zip(i_mc, j_mc))
 
 
+def test_burial_surface_reweight_interface_posteriors_and_robust_gate():
+    """Pure-DCA burial_proxy, surface_reweight, interface_posteriors, and block_zscore paralog/1-col-spike guard."""
+    rng = np.random.default_rng(203)
+    LA, LB, LC = 80, 80, 70
+    chains = (LA, LB, LC)
+    Ltot = sum(chains)
+    S = rng.normal(0.0, 0.01, size=(Ltot, Ltot))
+    S = 0.5 * (S + S.T)
+    np.fill_diagonal(S, 0.0)
+
+    # Plant folded domain core in chain A (residues 0..24 with strong long-range intra-chain contacts |i-j| >= 6);
+    # leave chain B purely unfolded/noisy (with only local helix band |i-j| <= 4) to test fold_snr IDP gating!
+    for i in range(25):
+        for j in range(i + 6, 32):
+            S[i, j] = S[j, i] = 0.30
+    for i in range(LB - 4):
+        for d_loc in (1, 2, 3, 4):
+            S[LA + i, LA + i + d_loc] = S[LA + i + d_loc, LA + i] = 0.35
+    # Shallow column confidence check: make residue 0 shallow (col_meff=1.0), rest deep (50.0)
+    col_meff = np.full(Ltot, 50.0)
+    col_meff[0] = 1.0
+
+    # 1. burial_proxy: buried core >> exposed surface; shallow column & unfolded/local-helix-only chain B stay 0
+    bp = jdca.burial_proxy(S, chains=chains, col_meff=col_meff)
+    assert isinstance(bp, jdca.BurialProxy)
+    assert bp.h_intra.shape == bp.burial.shape == bp.z_intra.shape == (Ltot,)
+    assert bp.fold_snr.shape == (3,)
+    assert np.all((bp.burial >= 0.0) & (bp.burial <= 1.0))
+    assert bp.fold_snr[0] > 1.7 and bp.fold_snr[1] < 0.7           # folded chain A vs local-helix-only IDP chain B
+    assert np.all(bp.burial[LA:LA + LB] == 0.0)                    # unfolded chain B stays neutral even at col_meff=50
+    assert bp.burial[0] == 0.0                                     # shallow col_meff <= 2.0 stays neutral
+    assert bp.burial[1:24].mean() > 0.70                           # buried core high
+    assert bp.burial[45:LA].mean() < 0.45                          # exposed tail lower
+    assert bp.h_intra[1:24].mean() > 5.0 * max(bp.h_intra[45:LA].mean(), 1e-4)
+    # Single-chain call matches chain A slice identically
+    bp_a = jdca.burial_proxy(S[:LA, :LA], col_meff=col_meff[:LA])
+    assert np.allclose(bp_a.burial, bp.burial[:LA]) and np.isclose(bp_a.fold_snr[0], bp.fold_snr[0])
+
+    # 2. surface_reweight: preserves intra-chain blocks bit-exact, symmetric, downweights buried inter-chain endpoints
+    S_rw = jdca.surface_reweight(S, chains=chains, col_meff=col_meff, strength=0.25)
+    assert np.allclose(S_rw, S_rw.T)
+    assert np.array_equal(S_rw[:LA, :LA], S[:LA, :LA])
+    assert np.array_equal(S_rw[LA:LA + LB, LA:LA + LB], S[LA:LA + LB, LA:LA + LB])
+    assert np.array_equal(jdca.surface_reweight(S, chains=chains, strength=0.0), S)
+    assert np.array_equal(jdca.surface_reweight(S[:LA, :LA], chains=(LA,)), S[:LA, :LA])
+    # A core residue (i=2) vs surface residue (i=55) with equal raw inter-chain coupling
+    S_eq = S.copy()
+    S_eq[2, LA + 15] = S_eq[LA + 15, 2] = 0.20
+    S_eq[55, LA + 15] = S_eq[LA + 15, 55] = 0.20
+    S_eq_rw = jdca.surface_reweight(S_eq, chains=chains, col_meff=col_meff, strength=0.25)
+    assert S_eq_rw[55, LA + 15] > S_eq_rw[2, LA + 15]
+
+    # 3. Build 3-chain stress matrix:
+    #    - Block (0, 2): TRUE localized interface (5 distinct residue pairs at 0.35 on surface residues 50..54)
+    #    - Block (0, 1): PARALOG DIAGONAL self-hit artifact (every i=0..79 paired with j=i at 0.25!)
+    #    - Block (1, 2): 1-COLUMN HUB SPIKE artifact (single col i=10 on chain 1 hits 8 cols on chain 2 at 0.40!)
+    S_st = S.copy()
+    for d_i in range(5):
+        ia, ic = 50 + d_i, LA + LB + 5 + d_i
+        S_st[ia, ic] = S_st[ic, ia] = 0.35
+    for i in range(LA):
+        S_st[i, LA + i] = S_st[LA + i, i] = 0.25 + 0.05 * ((i % 5) / 4.0)
+    for jc in range(8):
+        S_st[LA + 10, LA + LB + jc * 8] = S_st[LA + LB + jc * 8, LA + 10] = 0.40
+
+    pm = np.full((3, 3), 50.0)
+
+    # block_zscore: legacy robust_gate=False gets fooled on BOTH paralog (0,1) and 1-col spike (1,2)!
+    _, g_leg = jdca.block_zscore(S_st, chains=chains, pair_meff=pm, robust_gate=False, return_gate=True)
+    assert g_leg[0, 2] == 1.0 and g_leg[0, 1] == 1.0 and g_leg[1, 2] == 1.0
+
+    # block_zscore: default robust_gate=True passes TRUE interface (0,2) and REJECTS paralog (0,1) & 1-col spike (1,2)!
+    Z_rob, g_rob = jdca.block_zscore(S_st, chains=chains, pair_meff=pm, return_gate=True)
+    assert g_rob[0, 2] == 1.0
+    assert g_rob[0, 1] == 0.0 and np.all(Z_rob[:LA, LA:LA + LB] == 0.0)
+    assert g_rob[1, 2] == 0.0 and np.all(Z_rob[LA:LA + LB, LA + LB:] == 0.0)
+
+    # 4. interface_posteriors: calibrated pair_prob & 1D Noisy-OR residue_prob isolate true interface (0, 2)
+    ip = jdca.interface_posteriors(S_st, chains=chains, pair_meff=pm, col_meff=col_meff)
+    assert isinstance(ip, jdca.InterfacePosteriors)
+    assert ip.pair_prob.shape == ip.ppi_score.shape == ip.tail_excess.shape == (3, 3)
+    assert ip.residue_prob.shape == (Ltot,)
+    assert np.allclose(ip.pair_prob, ip.pair_prob.T) and np.all(np.diag(ip.pair_prob) == 0.0)
+    assert np.all((ip.pair_prob >= 0.0) & (ip.pair_prob <= 1.0))
+    assert np.all((ip.residue_prob >= 0.0) & (ip.residue_prob <= 1.0))
+    # True interface (0, 2) has high posterior; paralog (0, 1) and 1-col spike (1, 2) are suppressed!
+    assert ip.pair_prob[0, 2] > 0.85
+    assert ip.pair_prob[0, 1] < 0.05
+    assert ip.pair_prob[1, 2] < 0.05
+    # Hotspot residues (50..54 on chain 0, 5..9 on chain 2) stand out cleanly over non-interface background
+    assert ip.residue_prob[50:55].mean() > 0.50 and ip.residue_prob[50:55].mean() > 5.0 * ip.residue_prob[0:15].mean()
+    assert ip.residue_prob[LA + LB + 5:LA + LB + 10].mean() > 0.50
+    # Chain 1 has no true interface -> near-zero residue_prob
+    assert ip.residue_prob[LA:LA + LB].max() < 0.05
+
+    # Low pair_meff (< 2.0) zeros out pair_prob & ppi_score; K=1 returns clean zeros
+    ip_low = jdca.interface_posteriors(S_st, chains=chains, pair_meff=np.full((3, 3), 1.0))
+    assert np.all(ip_low.pair_prob == 0.0) and np.all(ip_low.residue_prob == 0.0)
+    ip_k1 = jdca.interface_posteriors(S[:LA, :LA], chains=(LA,))
+    assert ip_k1.pair_prob.shape == (1, 1) and np.all(ip_k1.residue_prob == 0.0)
+
+    # Single-chain multi-domain chimera (chains=None): cross-domain ~0.05x residual must NOT collapse MAD or inflate IDP burial
+    rng_ch = np.random.default_rng(123)
+    L1, L2 = 80, 220
+    Lc = L1 + L2
+    Ac = rng_ch.standard_normal((Lc, Lc)) * 0.0004
+    Ac[:L1, :L1] = rng_ch.standard_normal((L1, L1)) * 0.015  # unfolded shallow IDP with larger noise scale
+    Ac[L1:, L1:] = rng_ch.standard_normal((L2, L2)) * 0.008  # folded globular domain
+    S_ch = 0.5 * (Ac + Ac.T)
+    np.fill_diagonal(S_ch, 0.0)
+    bp_null_ch = jdca.burial_proxy(S_ch)
+    assert bp_null_ch.fold_snr[0] < 0.3 and bp_null_ch.burial.max() < 0.05
+    # Add long-range tertiary core contacts ONLY among buried core residues ((i - L1) % 3 == 0) of domain 2
+    for a_idx in range(0, L2, 3):
+        i = L1 + a_idx
+        for c in range(1, 7):
+            j = L1 + (a_idx + 18 * c) % (3 * (L2 // 3))
+            if abs(j - i) >= 6:
+                S_ch[i, j] = S_ch[j, i] = 0.06
+    bp_mix_ch = jdca.burial_proxy(S_ch)
+    bp_solo2 = jdca.burial_proxy(S_ch[L1:, L1:])
+    assert bp_mix_ch.burial[:L1].mean() < 0.05  # unfolded IDP domain stays neutral
+    assert bp_mix_ch.burial[L1::3].mean() > 0.70 and bp_mix_ch.burial[L1 + 1::3].mean() < 0.40
+    assert np.mean(np.abs(bp_mix_ch.burial[L1:] - bp_solo2.burial)) < 0.03
+
+    # Validation checks
+    with pytest.raises(ValueError, match='strength'):
+        jdca.surface_reweight(S, chains=chains, strength=1.5)
+    with pytest.raises(ValueError, match='surface_prior'):
+        jdca.interface_posteriors(S, chains=chains, surface_prior=-0.1)
+    with pytest.raises(ValueError, match='col_meff'):
+        jdca.burial_proxy(S, chains=chains, col_meff=np.ones(5))
+
+
 @pytest.mark.skipif('gpu' not in DEVICES, reason='needs a GPU')
 def test_span_multichain_gpu_oom_fallback(monkeypatch, capsys):
     """Multichain span_dca falls back cleanly on GPU OOM (2-chain -> CPU; 3-chain -> pairwise 2-chain)."""

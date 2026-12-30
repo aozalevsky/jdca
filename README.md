@@ -194,7 +194,9 @@ intra-chain), and GPU OOM fallback to the CPU:
     plus a zero-mean-mode paired core with per-pattern centering, superset overlap weights, and guarded 3-pass Tukey L1 median-polish
     rectangular APC (`jdca.apc_rect` / `jdca.apc_block`) for inter-chain blocks. Returns `SpanDCA` (4-tuple compatible with
     `IndepDCA`, plus symmetric `(K, K)` `.pair_meff` effective depth matrix). Also exports `jdca.read_chains`, `jdca.block_zscore`
-    (depth- and extreme-value-gated block Z-scores), and `jdca.ranking(..., chains=...)` (applying `min_separation` intra-chain only).
+    (depth- and paralog/spike-guarded block Z-scores), `jdca.burial_proxy` & `jdca.surface_reweight` (pure-DCA intra-chain
+    burial/surface re-weighting for inter-chain rankings), `jdca.interface_posteriors` (Bayesian per-chain-pair and 1D Noisy-OR
+    interface hotspot posteriors), and `jdca.ranking(..., chains=...)` (applying `min_separation` intra-chain only).
 * **`jdca.indep_gaussdca`** (`jdca.gaussdca(..., mode='indep')`) — 20-amino-acid gap-masked independence-prior GaussDCA with
   `jdca.overlap_weights` and co-occupancy-weighted APC (`jdca.apc_coocc`).
 
@@ -218,7 +220,9 @@ r = jdca.span_dca('alignment.a3m')                  # SpanDCA (4-tuple: scores, 
 r = jdca.span_dca('complex.a3m')                    # auto-detects ColabFold #L1,L2,...\tC1,C2,... header
 r = jdca.span_dca(Z, chains=(110, 85))              # explicit 2-Tier multi-chain span_dca; r.pair_meff is (2, 2)
 Z_blk = jdca.block_zscore(r.scores, (110, 85), r.pair_meff)
-i, j, s = jdca.ranking(r.scores, chains=(110, 85))  # min_separation applies intra-chain only
+ip = jdca.interface_posteriors(r.scores, (110, 85), r.pair_meff, r.col_meff)
+S_rw = jdca.surface_reweight(r.scores, (110, 85), r.col_meff)
+i, j, s = jdca.ranking(S_rw, chains=(110, 85))      # min_separation applies intra-chain only
 r = jdca.indep_gaussdca('alignment.a3m')
 ```
 

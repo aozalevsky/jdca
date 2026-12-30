@@ -22,6 +22,7 @@ with zero empirically fitted constants:
 import math
 import sys
 import warnings
+from typing import NamedTuple
 
 import numpy as np
 
@@ -44,6 +45,22 @@ class SpanDCA(IndepDCA):
 
     def __reduce__(self):
         return (self.__class__, tuple(self) + (self.pair_meff,))
+
+
+class BurialProxy(NamedTuple):
+    """Pure-DCA intra-chain burial/surface proxy (`h_intra`, `burial` in [0,1], `z_intra`, per-chain `fold_snr`)."""
+    h_intra: np.ndarray
+    burial: np.ndarray
+    z_intra: np.ndarray
+    fold_snr: np.ndarray
+
+
+class InterfacePosteriors(NamedTuple):
+    """Bayesian per-chain-pair and 1D Noisy-OR per-residue interface posteriors from a multi-chain DCA map."""
+    pair_prob: np.ndarray
+    residue_prob: np.ndarray
+    ppi_score: np.ndarray
+    tail_excess: np.ndarray
 
 
 def _validate_chains(chains, L):
@@ -184,14 +201,419 @@ def apc_block(S, C, chains, n_iter=3):
     return out
 
 
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
+
+
+def _robust_loc_scale(v):
+    """Median and Gaussian-consistent MAD (with IQR fallback when MAD collapses)."""
+    v = np.asarray(v, dtype=np.float64)
+    if v.size == 0:
+        return 0.0, 0.0
+    med = float(np.median(v))
+    mad = 1.4826 * float(np.median(np.abs(v - med)))
+    if mad < 1e-9 and v.size >= 4:
+        q75, q25 = np.percentile(v, [75.0, 25.0])
+        mad = float(q75 - q25) / 1.349
+    return med, mad
+
+
+def _bipartite_top3(Z2):
+    """Greedy bipartite top-3 (distinct rows and distinct columns) on a 2D score matrix with -inf for inactive entries.
+
+    Returns (mean_top3, mean_rank2_3). Dropping rank #1 gives breakdown-point = 1 against single-column hub artifacts.
+    """
+    Zc = Z2.copy()
+    matched = []
+    ncols = Zc.shape[1]
+    for _ in range(3):
+        fi = int(np.argmax(Zc))
+        ri, cj = divmod(fi, ncols)
+        val = float(Zc[ri, cj])
+        if not math.isfinite(val):
+            break
+        matched.append(val)
+        Zc[ri, :] = -np.inf
+        Zc[:, cj] = -np.inf
+    if len(matched) < 3:
+        return -np.inf, -np.inf
+    return float(sum(matched) / 3.0), float(0.5 * (matched[1] + matched[2]))
+
+
+def _directed_row_peaks(S, sls):
+    """Compute per-directed-chain-pair active row maxima, robust loc/scale, and chain-level MAD floor."""
+    K = len(sls)
+    pks, meds, mads = {}, {}, {}
+    for a in range(K):
+        sa = sls[a]
+        for b in range(K):
+            if a == b:
+                continue
+            Sab = S[sa, sls[b]]
+            ac = np.isfinite(Sab) & (Sab != 0.0)
+            ok = ac.any(axis=1)
+            pk = np.where(ok, np.where(ac, Sab, -np.inf).max(axis=1), np.nan)
+            pks[(a, b)] = pk
+            v = pk[ok]
+            meds[(a, b)], mads[(a, b)] = _robust_loc_scale(v) if v.size >= 4 else (0.0, 0.0)
+    max_mad = [max([mads[(a, c)] for c in range(K) if c != a] + [0.0]) for a in range(K)]
+    return pks, meds, mads, max_mad
+
+
+def _row_peak_tail(pk, med, mad, max_mad_chain, L_chain):
+    """Standardize row peaks with a 0.10*max_mad floor and return (z_dir, T_raw, T_trim) over top clamp(5%*L, 3, 10)."""
+    ok = np.isfinite(pk)
+    den = max(mad, 0.10 * max_mad_chain, 1e-6)
+    z = np.where(ok, (pk - med) / den, 0.0)
+    n_ok = int(ok.sum())
+    if n_ok < 4:
+        return z, 0.0, 0.0
+    zs = np.sort(z[ok])
+    k = min(max(int(round(0.05 * L_chain)), 3), 10, n_ok)
+    t_raw = float(zs[-k:].mean())
+    k_tr = min(k, n_ok - 1)
+    t_trim = float(zs[-(k_tr + 1):-1].mean()) if k_tr >= 2 else t_raw
+    return z, t_raw, t_trim
+
+
+def _depth_gate(pm, meff_min):
+    if pm is None:
+        return 1.0
+    if float(meff_min) <= 2.0:
+        return 1.0 if pm >= float(meff_min) else 0.0
+    return float(np.clip((pm - 2.0) / max(float(meff_min) - 2.0, 1e-6), 0.0, 1.0))
+
+
+def _local_neg_diff_disp(Sk, mask, ms):
+    """Compact (7x7) first-difference dispersion of negative-clipped S (zero bias from contacts or constant APC linkers)."""
+    from scipy.ndimage import uniform_filter
+
+    Lk = Sk.shape[0]
+    X = np.where(mask, np.minimum(Sk, 0.0), 0.0)
+    dx = np.zeros_like(X)
+    mx = mask[:, 1:] & mask[:, :-1]
+    dx[:, 1:] = np.where(mx, np.abs(X[:, 1:] - X[:, :-1]), 0.0)
+    dy = np.zeros_like(X)
+    my = mask[1:, :] & mask[:-1, :]
+    dy[1:, :] = np.where(my, np.abs(X[1:, :] - X[:-1, :]), 0.0)
+    m_d = np.zeros_like(mask)
+    m_d[:, 1:] |= mx
+    m_d[1:, :] |= my
+    d = 0.5 * (dx + dy)
+    num = uniform_filter(np.where(m_d, d, 0.0), size=7, mode='nearest')
+    den = np.maximum(uniform_filter(m_d.astype(np.float64), size=7, mode='nearest'), 1e-6)
+    sd = num / den
+    idx = np.arange(Lk)
+    dist = np.abs(idx[:, None] - idx[None, :])
+    near = (dist >= ms) & (dist <= min(Lk - 1, ms + 20))
+    dn = np.zeros(Lk, dtype=np.float64)
+    for i in range(Lk):
+        vi = sd[i, near[i]]
+        if vi.size:
+            dn[i] = float(np.median(vi))
+    return sd, dn
+
+
+def burial_proxy(scores, chains=None, col_meff=None, min_sep=6, topk=4):
+    """Pure-DCA intra-chain burial/surface proxy computed solely from long-range intra-chain couplings.
+
+    For each chain `k` (or the whole matrix when `chains=None`), computes over `|j - i| >= min_sep`
+    (strictly excluding local secondary-structure bands `|j - i| < min_sep`):
+    - `h_intra[i]`: mean of the top `topk` finite intra-chain couplings `scores[i, j]` with `|j - i| >= min_sep`
+      (buried hydrophobic core residues accumulate many strong long-range intra-chain contacts; exposed surface
+      and loop residues have low `h_intra`).
+    - `z_intra[i]`: robust within-domain MAD Z-score of `h_intra` (calibrated on columns with `col_meff >= 2.0`
+      when `col_meff` is supplied).
+    - `fold_snr[k]`: length-invariant 75th-percentile long-range row tail contrast
+      `p75_i((h_intra[i] - med_j S_ij) / scale_i) - sqrt(2 ln(max(L_eff, 8) / 2.5))`, where `scale_i` floors
+      row MAD by its negative extreme spread (`(med - bot_k) / null_off`) so cross-domain near-zero blocks never
+      collapse MAD (`~ -0.4` on pure noise, `<= +0.66` on unfolded IDPs / single-helix tails / shallow clonal MSAs,
+      `+1.7..+10.2` on well-sampled folded domains).
+    - `burial[i]`: smooth burial probability in `[0, 1]`, `fold_conf[i] * conf[i] * sigmoid(z_intra[i] - 0.5)`,
+      where `fold_conf = clip((fold_snr - 0.70) / 1.0, 0, 1)` keeps unfolded IDPs, single-helix tails, and
+      unconverged shallow/clonal chains neutral (`0`) even at high `col_meff`, and
+      `conf[i] = clip((col_meff[i] - 2.0) / 8.0, 0, 1)` keeps shallow columns neutral when `col_meff` is given.
+
+    Automatically detects disconnected multi-domain / chimeric single-chain blocks (and out-of-window zero regions)
+    purely from the negative-half first-difference dispersion of `scores`, standardizing `z_intra` and `fold_conf`
+    per co-spanned domain without requiring external co-occupancy matrices while leaving single-domain chains untouched.
+
+    Returns `BurialProxy(h_intra, burial, z_intra, fold_snr)` (`(L,)`, `(L,)`, `(L,)`, `(K,)` float64).
+    """
+    S = np.asarray(scores, dtype=np.float64)
+    if S.ndim != 2 or S.shape[0] != S.shape[1]:
+        raise ValueError(f'scores must be a square 2D matrix, got shape {S.shape}')
+    Ltot = S.shape[0]
+    chains = (Ltot,) if chains is None else _validate_chains(chains, Ltot)
+    if isinstance(min_sep, bool) or not isinstance(min_sep, (int, np.integer)) or int(min_sep) < 1:
+        raise ValueError(f'min_sep={min_sep!r}: expected a positive integer')
+    if isinstance(topk, bool) or not isinstance(topk, (int, np.integer)) or int(topk) < 1:
+        raise ValueError(f'topk={topk!r}: expected a positive integer')
+    if col_meff is not None:
+        W = np.asarray(col_meff, dtype=np.float64)
+        if W.shape != (Ltot,):
+            raise ValueError(f'col_meff must have shape ({Ltot},), got {W.shape}')
+    else:
+        W = None
+
+    h_intra = np.zeros(Ltot, dtype=np.float64)
+    z_intra = np.zeros(Ltot, dtype=np.float64)
+    burial = np.zeros(Ltot, dtype=np.float64)
+    fold_snr = np.zeros(len(chains), dtype=np.float64)
+    ms = int(min_sep)
+    tk = int(topk)
+
+    for ci, sl in enumerate(_chain_slices(chains)):
+        Lk = sl.stop - sl.start
+        if Lk <= ms:
+            continue
+        Sk = S[sl, sl]
+        idx = np.arange(Lk)
+        mask = (np.abs(idx[:, None] - idx[None, :]) >= ms) & np.isfinite(Sk)
+        if W is not None:
+            Wk = W[sl]
+            ok_w = np.isfinite(Wk) & (Wk >= 2.0)
+            conf = np.clip((np.nan_to_num(Wk, nan=0.0) - 2.0) / 8.0, 0.0, 1.0)
+        else:
+            ok_w = np.ones(Lk, dtype=bool)
+            conf = np.ones(Lk, dtype=np.float64)
+
+        # Detect disconnected multi-domain / chimeric blocks purely from negative-half dispersion
+        is_chimera = False
+        peer = None
+        if Lk >= max(32, 2 * ms + 8):
+            sd, dn = _local_neg_diff_disp(Sk, mask, ms)
+            med_dn = float(np.median(dn[ok_w])) if ok_w.any() else float(np.median(dn))
+            if med_dn > 1e-12:
+                aff_geo = sd / np.sqrt(np.maximum(np.outer(dn, dn), 1e-24))
+                act_c = ok_w & (dn > 0.10 * med_dn)
+                if int(act_c.sum()) < 16:
+                    act_c = np.ones(Lk, dtype=bool)
+                if float((aff_geo[np.ix_(act_c, act_c)] < 0.25).mean()) >= 0.08:
+                    is_chimera = True
+                    peer = (
+                        (sd >= 0.30 * np.maximum(dn[:, None], dn[None, :]))
+                        & (dn[None, :] >= 0.25 * dn[:, None])
+                        & (dn[None, :] > 1e-12)
+                    )
+                    np.fill_diagonal(peer, True)
+                    too_small = peer.sum(axis=1) < min(Lk, max(16, ms + 4))
+                    if too_small.any():
+                        peer[too_small, :] = True
+
+        hk = np.zeros(Lk, dtype=np.float64)
+        rce = np.full(Lk, np.nan, dtype=np.float64)
+        if not is_chimera:
+            A = np.where(mask, Sk, -np.inf)
+            k = min(tk, Lk - ms)
+            top = np.sort(A, axis=1)[:, -k:]
+            fin = np.isfinite(top)
+            cnt = fin.sum(axis=1)
+            hk = np.where(cnt > 0, np.where(fin, top, 0.0).sum(axis=1) / np.maximum(cnt, 1), 0.0)
+            null_off = math.sqrt(2.0 * math.log(max(Lk, 8) / 2.5))
+            for i in range(Lk):
+                v = Sk[i, mask[i]]
+                if v.size < 8:
+                    continue
+                rmed, rmad = _robust_loc_scale(v)
+                bk = min(k, v.size)
+                bot_k = float(np.partition(v, bk - 1)[:bk].mean())
+                sc = max(rmad, max(rmed - bot_k, 0.0) / null_off)
+                if sc > 1e-12:
+                    rce[i] = (float(hk[i]) - rmed) / max(sc, 1e-6) - null_off
+            ok_rce = np.isfinite(rce) & (ok_w if int((np.isfinite(rce) & ok_w).sum()) >= 8 else True)
+            fsnr = float(np.percentile(rce[ok_rce], 75.0)) if ok_rce.any() else -1.0
+            fold_snr[ci] = fsnr
+            ref = hk[ok_w] if int(ok_w.sum()) >= 8 else hk
+            med, mad = _robust_loc_scale(ref)
+            zk = (hk - med) / max(mad, 1e-6) if mad > 1e-12 else np.zeros(Lk, dtype=np.float64)
+            fold_conf_loc = float(np.clip((fsnr - 0.70) / 1.0, 0.0, 1.0))
+        else:
+            for i in range(Lk):
+                mi = mask[i] & peer[i]
+                if int(mi.sum()) < 8:
+                    mi = mask[i]
+                v = Sk[i, mi]
+                if v.size == 0:
+                    continue
+                vs = np.sort(v)
+                k = min(tk, vs.size)
+                pt = float(vs[-k:].mean())
+                hk[i] = pt
+                if vs.size >= 8:
+                    rmed, rmad = _robust_loc_scale(vs)
+                    l_eff = int(peer[i].sum()) if int((mask[i] & peer[i]).sum()) >= 8 else Lk
+                    null_off = math.sqrt(2.0 * math.log(max(l_eff, 8) / 2.5))
+                    sc = max(rmad, max(rmed - float(vs[:k].mean()), 0.0) / null_off)
+                    if sc > 1e-12:
+                        rce[i] = (pt - rmed) / max(sc, 1e-6) - null_off
+            ok_rce = np.isfinite(rce) & (ok_w if int((np.isfinite(rce) & ok_w).sum()) >= 8 else True)
+            fsnr = float(np.percentile(rce[ok_rce], 75.0)) if ok_rce.any() else -1.0
+            fold_snr[ci] = fsnr
+            zk = np.zeros(Lk, dtype=np.float64)
+            fs_loc = np.full(Lk, fsnr, dtype=np.float64)
+            for i in range(Lk):
+                pi = peer[i]
+                pi_w = pi & ok_w
+                ref_mask = pi_w if int(pi_w.sum()) >= 8 else pi
+                med, mad = _robust_loc_scale(hk[ref_mask])
+                zk[i] = (hk[i] - med) / max(mad, 1e-6) if mad > 1e-12 else 0.0
+                r_mask = pi & np.isfinite(rce) & (ok_w if int((pi & np.isfinite(rce) & ok_w).sum()) >= 8 else True)
+                if r_mask.any():
+                    fs_loc[i] = float(np.percentile(rce[r_mask], 75.0))
+            fold_conf_loc = np.clip((fs_loc - 0.70) / 1.0, 0.0, 1.0)
+
+        h_intra[sl] = hk
+        z_intra[sl] = zk
+        burial[sl] = fold_conf_loc * conf * _sigmoid(zk - 0.5)
+
+    return BurialProxy(h_intra, burial, z_intra, fold_snr)
+
+
+def surface_reweight(scores, chains, col_meff=None, strength=0.25, min_sep=6, topk=4):
+    """Downweight buried-core endpoints on inter-chain DCA blocks using the pure-DCA `burial_proxy`.
+
+    Applies `w_i = 1 - strength * burial[i]` multiplicatively (`w_i * w_j`) to off-diagonal inter-chain blocks
+    `(a, b)` (`a != b`) only, leaving intra-chain diagonal blocks `(k, k)` bit-exact untouched. Suppresses
+    buried-core phylogenetic/indirect false positives on inter-chain contact rankings (`jdca.ranking`) with zero
+    3D structure input.
+
+    Always run PPI detection / gating (`block_zscore`, `interface_posteriors`) on the unmodified APC `scores`
+    *before* calling `surface_reweight`, as multiplying null blocks by `w_a w_b^T` introduces rank-1 corner bias.
+    """
+    S = np.asarray(scores, dtype=np.float64)
+    if S.ndim != 2 or S.shape[0] != S.shape[1]:
+        raise ValueError(f'scores must be a square 2D matrix, got shape {S.shape}')
+    if not (0.0 <= float(strength) <= 1.0):
+        raise ValueError(f'strength={strength!r}: expected a value in [0, 1]')
+    chains = _validate_chains(chains, S.shape[0])
+    out = S.copy()
+    if len(chains) < 2 or float(strength) == 0.0:
+        return out
+    bp = burial_proxy(S, chains=chains, col_meff=col_meff, min_sep=min_sep, topk=topk)
+    w = 1.0 - float(strength) * bp.burial
+    sls = _chain_slices(chains)
+    for a, sa in enumerate(sls):
+        for b in range(a + 1, len(sls)):
+            sb = sls[b]
+            blk = S[sa, sb] * (w[sa, None] * w[None, sb])
+            out[sa, sb] = blk
+            out[sb, sa] = blk.T
+    return out
+
+
+def interface_posteriors(scores, chains, pair_meff=None, col_meff=None, min_sep=6, meff_min=5.7,
+                         surface_prior=0.25):
+    """Pure-DCA Bayesian per-chain-pair interaction posterior and 1D Noisy-OR interface hotspot posterior.
+
+    Adapts the per-chain-pair row-peak MAD standardization and Noisy-OR union posterior to multi-chain DCA maps,
+    with breakdown-point-1 protection against single-column hub spikes and paralogous diagonal self-hits:
+    - Directed row peaks `S_{i, b} = max_{j in b} S[i, j]` standardized per `(a, b)` using `median / max(1.4826*MAD,
+      0.10 * max_c MAD_{a,c})`. Paralogous diagonal self-hits inflate the 1D row-peak MAD across the whole chain
+      and collapse `tail_excess`, rejecting them without reading `.a3m` headers.
+    - Trimmed top-`k` (`k = clamp(round(0.05 * L_a), 3, 10)`, dropping rank #1) taken as `T_trim_min = min(T_ab, T_ba)`
+      combined with bipartite-matched 2D ranks #2-#3 excess `z_bip23` and `K`-aware sparsity prior
+      `p0 = min(0.5, 2 / max(1, K - 1))` plus paired depth gate (`pair_meff`) yields calibrated `pair_prob[a, b]`.
+    - Continuous unclipped `ppi_score[a, b] = 0.5 * z_bip3 + T_sym` ranks interacting vs non-interacting chain pairs.
+    - Per-residue 1D Noisy-OR union `h_cross[i] = 1 - prod_{b != a} (1 - pair_prob[a, b] * sigmoid((z_{i,b} - 3)/0.75))`
+      optionally modulated by `(1 - surface_prior * burial_proxy(...).burial)` yields `residue_prob[i]` in `[0, 1]`.
+
+    Returns `InterfacePosteriors(pair_prob, residue_prob, ppi_score, tail_excess)`.
+    """
+    S = np.asarray(scores, dtype=np.float64)
+    if S.ndim != 2 or S.shape[0] != S.shape[1]:
+        raise ValueError(f'scores must be a square 2D matrix, got shape {S.shape}')
+    Ltot = S.shape[0]
+    chains = _validate_chains(chains, Ltot)
+    K = len(chains)
+    if not (0.0 <= float(surface_prior) <= 1.0):
+        raise ValueError(f'surface_prior={surface_prior!r}: expected a value in [0, 1]')
+    if pair_meff is not None:
+        pm_arr = np.asarray(pair_meff, dtype=np.float64)
+        if pm_arr.shape != (K, K):
+            raise ValueError(f'pair_meff must have shape ({K}, {K}), got {pm_arr.shape}')
+    else:
+        pm_arr = None
+    if col_meff is not None:
+        W = np.asarray(col_meff, dtype=np.float64)
+        if W.shape != (Ltot,):
+            raise ValueError(f'col_meff must have shape ({Ltot},), got {W.shape}')
+    else:
+        W = None
+
+    pair_prob = np.zeros((K, K), dtype=np.float64)
+    ppi_score = np.zeros((K, K), dtype=np.float64)
+    tail_excess = np.zeros((K, K), dtype=np.float64)
+    residue_prob = np.zeros(Ltot, dtype=np.float64)
+    if K < 2:
+        return InterfacePosteriors(pair_prob, residue_prob, ppi_score, tail_excess)
+
+    sls = _chain_slices(chains)
+    pks, meds, mads, max_mad = _directed_row_peaks(S, sls)
+    p0 = min(0.5, 2.0 / max(1, K - 1))
+    logit_p0 = math.log(p0 / (1.0 - p0))
+    z_dir = {}
+
+    for a in range(K):
+        sa = sls[a]
+        for b in range(a + 1, K):
+            sb = sls[b]
+            Sab = S[sa, sb]
+            act = np.isfinite(Sab) & (Sab != 0.0)
+            n_act = int(act.sum())
+            pm = float(pm_arr[a, b]) if pm_arr is not None else None
+            if n_act < 16 or (pm is not None and pm < 2.0):
+                z_dir[(a, b)] = np.zeros(chains[a], dtype=np.float64)
+                z_dir[(b, a)] = np.zeros(chains[b], dtype=np.float64)
+                continue
+            vals = Sab[act]
+            mu, sd = float(vals.mean()), max(float(vals.std()), 1e-6)
+            Z2 = np.where(act, (Sab - mu) / sd, -np.inf)
+            tau0 = math.sqrt(2.0 * math.log(max(n_act, 2))) + 2.0
+            zb3, zb23 = _bipartite_top3(Z2)
+            bip3_ex = (zb3 - tau0) if math.isfinite(zb3) else -10.0
+            bip23_ex = (zb23 - tau0) if math.isfinite(zb23) else -10.0
+
+            za, tra, tta = _row_peak_tail(pks[(a, b)], meds[(a, b)], mads[(a, b)], max_mad[a], chains[a])
+            zb, trb, ttb = _row_peak_tail(pks[(b, a)], meds[(b, a)], mads[(b, a)], max_mad[b], chains[b])
+            z_dir[(a, b)] = za
+            z_dir[(b, a)] = zb
+            t_sym = 0.5 * (tra + trb)
+            t_tr_min = min(tta, ttb)
+            g_dep = _depth_gate(pm, meff_min)
+            w_ab = g_dep * float(_sigmoid(logit_p0 + 1.5 * (t_tr_min - 3.6)) * _sigmoid(1.5 * (bip23_ex + 1.0)))
+            pair_prob[a, b] = pair_prob[b, a] = w_ab
+            ppi_score[a, b] = ppi_score[b, a] = 0.5 * bip3_ex + t_sym
+            tail_excess[a, b] = tail_excess[b, a] = t_tr_min
+
+    bp = burial_proxy(S, chains=chains, col_meff=W, min_sep=min_sep) if float(surface_prior) > 0.0 else None
+    for a, sa in enumerate(sls):
+        prod = np.ones(chains[a], dtype=np.float64)
+        for b in range(K):
+            if b == a or pair_prob[a, b] <= 0.0:
+                continue
+            qb = _sigmoid((z_dir[(a, b)] - 3.0) / 0.75)
+            prod *= (1.0 - pair_prob[a, b] * qb)
+        hc = 1.0 - prod
+        if bp is not None:
+            hc = hc * (1.0 - float(surface_prior) * bp.burial[sa])
+        residue_prob[sa] = hc
+
+    return InterfacePosteriors(pair_prob, residue_prob, ppi_score, tail_excess)
+
+
 def block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_gate=True, null_margin=2.0,
-                 clip=None, return_gate=False):
+                 robust_gate=True, clip=None, return_gate=False):
     """Block-calibrated Z-score map for single- or multi-chain DCA score matrices.
 
     - Diagonal (intra-chain) blocks (k, k): mean/std over finite entries with |i - j| >= `min_sep` (exact monomer Z-score).
     - Off-diagonal (inter-chain) blocks (a, b): mean/std over active finite non-zero entries, gated by paired depth
-      `pair_meff[a, b]` (0 below 2.0, linear ramp [2.0, `meff_min`], 1 above) and extreme-value null floor
-      `g_sig = clip((z_top3 - (sqrt(2 ln N_act) + 2.0)) / null_margin, 0, 1)` when `null_gate=True`.
+      `pair_meff[a, b]` (0 below 2.0, linear ramp [2.0, `meff_min`], 1 above) and, when `null_gate=True`:
+        - `robust_gate=True` (default): breakdown-point-1 bipartite-matched ranks #2-#3 excess
+          `clip((z_bip23 - (sqrt(2 ln N_act) + 1.0)) / null_margin, 0, 1)` multiplied by trimmed row-peak MAD
+          localization `clip((T_trim_min - 2.8) / 1.5, 0, 1)` (automatically rejects single-column hub spikes,
+          heavy-tailed noise blocks, and paralogous diagonal self-hits without reading `.a3m` headers).
+        - `robust_gate=False`: legacy 2D top-3 gate `clip((z_top3 - (sqrt(2 ln N_act) + 2.0)) / null_margin, 0, 1)`.
     - Optional `clip=(lo, hi)` clips active gated inter-chain Z-scores (leaving intra-chain blocks untouched).
     Returns Z (L, L) float64, or (Z, gate) with symmetric (K, K) gate matrix when `return_gate=True`.
     """
@@ -231,6 +653,10 @@ def block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_g
         Z[sl, sl] = Zk
         gate[k, k] = 1.0
 
+    use_robust = bool(null_gate) and bool(robust_gate) and K >= 2
+    if use_robust:
+        pks, meds, mads, max_mad = _directed_row_peaks(S, sls)
+
     for a in range(K):
         sa = sls[a]
         for b in range(a + 1, K):
@@ -245,16 +671,23 @@ def block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_g
             mu = float(vals.mean())
             sd = float(vals.std())
             Z_raw = np.where(act, (Sab - mu) / max(sd, 1e-6), 0.0)
-            top3 = np.partition(Z_raw[act], -3)[-3:]
-            z_top3 = float(top3.mean())
-            tau0 = math.sqrt(2.0 * math.log(max(n_act, 2))) + 2.0
-            if pm is None:
-                g_dep = 1.0
-            elif float(meff_min) <= 2.0:
-                g_dep = 1.0 if pm >= float(meff_min) else 0.0
+            g_dep = _depth_gate(pm, meff_min)
+            if not null_gate:
+                g_sig = 1.0
+            elif use_robust:
+                Z2 = np.where(act, Z_raw, -np.inf)
+                _, zb23 = _bipartite_top3(Z2)
+                tau_bip = math.sqrt(2.0 * math.log(max(n_act, 2))) + 1.0
+                g_bip = float(np.clip((zb23 - tau_bip) / max(float(null_margin), 1e-6), 0.0, 1.0)) if math.isfinite(zb23) else 0.0
+                _, _, tta = _row_peak_tail(pks[(a, b)], meds[(a, b)], mads[(a, b)], max_mad[a], chains[a])
+                _, _, ttb = _row_peak_tail(pks[(b, a)], meds[(b, a)], mads[(b, a)], max_mad[b], chains[b])
+                g_loc = float(np.clip((min(tta, ttb) - 2.8) / 1.5, 0.0, 1.0))
+                g_sig = g_bip * g_loc
             else:
-                g_dep = float(np.clip((pm - 2.0) / max(float(meff_min) - 2.0, 1e-6), 0.0, 1.0))
-            g_sig = float(np.clip((z_top3 - tau0) / max(float(null_margin), 1e-6), 0.0, 1.0)) if null_gate else 1.0
+                top3 = np.partition(Z_raw[act], -3)[-3:]
+                z_top3 = float(top3.mean())
+                tau0 = math.sqrt(2.0 * math.log(max(n_act, 2))) + 2.0
+                g_sig = float(np.clip((z_top3 - tau0) / max(float(null_margin), 1e-6), 0.0, 1.0))
             g = g_dep * g_sig
             gate[a, b] = gate[b, a] = g
             if g > 0.0:

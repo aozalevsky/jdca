@@ -160,16 +160,41 @@ and off-diagonals hold the median paired co-occupancy depth of interface `(a, b)
 
 * `jdca.read_chains(path)`: parses ColabFold `#L1,L2,...[\tC1,C2,...]` unique-entity lengths (ignoring copy cardinalities).
 * `jdca.apc_rect(S_ab, C_ab)` and `jdca.apc_block(S, C, chains)`: guarded Tukey L1 rectangular APC and block-aware APC.
-* `jdca.block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_gate=True, clip=None, return_gate=False)`:
+* `jdca.block_zscore(S, chains=None, pair_meff=None, min_sep=6, meff_min=5.7, null_gate=True, null_margin=2.0, robust_gate=True, clip=None, return_gate=False)`:
   standardizes intra-chain blocks on `|i − j| ≥ min_sep` and inter-chain blocks on active non-zero entries (`std`-scale), gating
-  each inter-chain block by paired depth (`pair_meff[a, b]`) and extreme-value Bonferroni floor
-  `clip((z_top3 − (√(2 ln N_act) + 2)) / 2, 0, 1)` to zero out deep non-interacting or falsely paired blocks (e.g. Ab–Ag).
+  each inter-chain block by paired depth (`pair_meff[a, b]`) and, when `null_gate=True` and `robust_gate=True` (default since
+  `0.2.3`), a breakdown-point-1 joint gate combining bipartite-matched ranks #2–#3 excess
+  `clip((z_bip23 − (√(2 ln N_act) + 1)) / null_margin, 0, 1)` with trimmed row-peak MAD localization
+  `clip((T_trim_min − 2.8) / 1.5, 0, 1)`. Across 163 negative/artifact controls (60 non-contacting `4HEA` operon pairs, 45
+  shuffled MSAs, 45 synthetic `+25σ` 1-column hub spikes, and 13 zero-signal/Ab–Ag/paralog-diagonal blocks), `robust_gate=True`
+  cuts false positives (`gate ≥ 0.25`) from 49.7% to **0.0%** (including automatically zeroing paralogous diagonal self-hits
+  like `2D1P_0-1` and `1VFB_0-1` without reading `.a3m` headers). Pass `robust_gate=False` for the legacy `0.2.1` top-3 gate.
+* `jdca.burial_proxy(scores, chains=None, col_meff=None, min_sep=6, topk=4)` and
+  `jdca.surface_reweight(scores, chains, col_meff=None, strength=0.25, min_sep=6, topk=4)`:
+  100% pure-DCA intra-chain burial estimator returning `BurialProxy(h_intra, burial, z_intra, fold_snr)` — `h_intra[i]` = mean
+  of top-`topk` long-range intra-chain couplings `|j − i| ≥ min_sep` (Spearman `+0.42..+0.51` with crystal 3D burial across 220
+  chains), length-invariant chain fold-emergence score `fold_snr[k] = p75_i((h_intra[i] − med_j)/MAD_j − √(2 ln(max(L_k, 8)/2.5)))`
+  (1.0000 ROC-AUC separating folded domains — `[+1.74, +10.15]` deep, `+0.82` shallow MDM2 — from unfolded IDPs / single-helix
+  tails `[-0.56, +0.66]`), and
+  confidence-weighted smooth `burial[i] = fold_conf[i] · conf[i] · σ(z_intra[i] − 0.5) ∈ [0, 1]` that stays neutral (`0`) on
+  unfolded IDPs, single-helix tails, and unconverged shallow/clonal chains (`mean IDP burial: 0.436 → 0.168`), and automatically
+  isolates disconnected single-chain multi-domain / chimeric blocks purely from the negative-half first-difference dispersion of
+  `scores` (preventing cross-domain MAD collapse or cross-domain burial inflation even when `chains=None`).
+  `surface_reweight` applies `w_i = 1 − strength · burial[i]` multiplicatively to inter-chain blocks only (leaving intra-chain
+  blocks untouched). Always run PPI gating (`block_zscore` / `interface_posteriors`) on unmodified APC scores *before*
+  `surface_reweight`.
+* `jdca.interface_posteriors(scores, chains, pair_meff=None, col_meff=None, min_sep=6, meff_min=5.7, surface_prior=0.25)`:
+  returns `InterfacePosteriors(pair_prob, residue_prob, ppi_score, tail_excess)` — calibrated Bayesian chain-pair interaction
+  posterior (with `K`-aware sparsity prior `p0 = min(0.5, 2 / max(1, K − 1))`, chain-level MAD floor, and breakdown-point-1
+  paralog/spike immunity), continuous unclipped `ppi_score = 0.5 · z_bip3 + T_sym`, and 1D Noisy-OR per-residue interface hotspot
+  posterior modulated by the intra-chain burial prior.
 * `jdca.ranking(scores, min_separation=5, chains=None)`: when `chains` is given, applies `min_separation` only intra-chain so
   inter-chain contacts near chain boundaries are preserved (also wired into `jdca --method span --chains ...`).
 
-> **Note on homologous/paralogous chain pairs**: on paralogous heteromers (e.g. SmD1–SmD2, IgV Light–Heavy), ColabFold `pairgreedy`
-> can occasionally emit overlapping self-hits (the same UniRef sequence aligned to both chains), which produce artificial diagonal
-> inter-chain couplings unless filtered during MSA construction.
+> **Note on homologous/paralogous chain pairs**: on paralogous heteromers (e.g. SmD1–SmD2, IgV Light–Heavy, `2D1P` TusB–TusC),
+> ColabFold `pairgreedy` can emit overlapping self-hits (the same UniRef sequence aligned to both chains) that produce artificial
+> diagonal inter-chain couplings. Because those self-hits light up 50–100% of residues along the chain, they inflate the 1D
+> row-peak MAD by 5–15× and are automatically flagged/zeroed by `block_zscore(..., robust_gate=True)` and `interface_posteriors`.
 
 ### Multi-chain contact benchmarks (110 real interfaces + 58 shuffled controls)
 
@@ -185,22 +210,47 @@ taxonomic (`unpaired_msas/`, 30) suites, and 18 ColabFold hybrid heteromer inter
 | **`span_dca(..., chains=..., score='fn')`** | **0.0796** | **0.0837** | 0.1273 | 0.0909 | **0.0953** | 0.52% |
 
 On `unpaired_msas`, `span_dca(..., chains=...)` improves +17.0% relative AP over Humphreys et al. (22W–0T–8L) and 14W–1T–3L on
-ColabFold hybrid MSAs; on `4HEA` Complex I PPI screening (91 pairs), zMax ROC-AUC reaches 0.793–0.818 vs 0.747 for Humphreys et al.
+ColabFold hybrid MSAs.
+
+### Pure-DCA post-processing (`surface_reweight`, `interface_posteriors`, `robust_gate`)
+
+Applying `jdca.surface_reweight(r.scores, chains, r.col_meff, strength=0.25)` after `span_dca` (purely from intra-chain diagonal
+blocks, zero 3D structure input) improves inter-chain contact AP and P@10 across all **5 real suites** (**104W–18T–25L** across
+147 contacting interfaces, $p \approx 1.6 \times 10^{-12}$) with zero shuffled false-positive inflation (45 shuffled P@10: 0.44% →
+0.44%):
+
+| suite | N | `span_dca` AP (P@10) | `+ surface_reweight` AP (P@10) | W–T–L |
+|---|---:|---:|---:|---:|
+| Sergey 2014 (`pdb_bench`) | 31 | 0.0747 (42.6%) | **0.0800** (**46.5%**) | 23W–3T–6L |
+| Sergey 2026 operon | 30 | 0.0785 (40.3%) | **0.0816** (40.3%) | 20W–3T–7L |
+| Sergey 2026 `unpaired_msas` | 30 | 0.1336 (53.0%) | **0.1387** (53.0%) | **27W–1T–2L** |
+| `4HEA` Complex I (14 chains) | 31 | 0.0426 (23.5%) | **0.0443** (**25.5%**) | 21W–5T–5L |
+| ColabFold heteromer + IDP panel | 24 | 0.0722 (25.8%) | **0.0746** (**26.7%**) | 13W–6T–5L |
+| **5-suite mean** | **147** | 0.0803 (37.1%) | **0.0838** (**38.4%**) | **104W–18T–25L** |
+
+On `4HEA` Complex I PPI screening (91 pairs: 31 contacting vs 60 non-contacting in the same bacterial operon), `ppi_score` from
+`jdca.interface_posteriors` reaches **0.8317 ROC-AUC** (0.8187 AP), improving over `block_zscore` `z2d_ex` (0.8118), Baker `smax`
+(0.7629), and Humphreys et al. (0.747). On 14-subunit holoenzyme residue hotspot prediction, Bayesian Noisy-OR + burial prior
+improves over raw `max_b S_ib` (AP 0.5547 → **0.5746**, ROC-AUC 0.6129 → **0.6240**), and beats raw row-peak MAD-Z on all 3
+Sergey suites (`+0.011..+0.018` ROC-AUC).
 
 ### Multi-chain GPU speed & CPU / float64 parity
 
 Measured on an NVIDIA L40 GPU (JAX 0.11.2, warm median of 5 runs in `0.2.2`) against 8 CPU cores (`OMP_NUM_THREADS=8`) and
 against `0.2.1` on the same GPU:
 
-| complex | M (M_pair) | L | chains | CPU (8c) | GPU `0.2.1` | GPU `0.2.2` | vs CPU (`0.2.1`) | max \|ΔS\| (GPU vs CPU) | `block_zscore` gates |
+| complex | M (M_pair) | L | chains | CPU (8c) | GPU `0.2.1` | GPU `0.2.2` | vs CPU (`0.2.1`) | max \|ΔS\| (GPU vs CPU) | `block_zscore` gates (`0.2.3`) |
 |---|---:|---:|---|---:|---:|---:|---:|---:|---|
-| `1UB4_MazFE` | 11,594 (2,740) | 195 | `(110, 85)` | 1.73 s | 0.133 s | **0.048 s** | 36.0× (2.76×) | 3.41e-6 (`ref64: 3.41e-6`) | `[0.55]` |
+| `1UB4_MazFE` | 11,594 (2,740) | 195 | `(110, 85)` | 1.73 s | 0.133 s | **0.048 s** | 36.0× (2.76×) | 3.41e-6 (`ref64: 3.41e-6`) | `[0.49]` |
 | `1FM0_MoaDE` | 21,426 (11,140) | 231 | `(81, 150)` | 6.81 s | 0.437 s | **0.261 s** | 26.1× (1.68×) | 1.38e-5 (`ref64: 1.38e-5`) | `[1.00]` |
 | `1EFP_ETF` | 43,545 (27,947) | 559 | `(307, 252)` | 82.84 s | 2.030 s | **0.899 s** | 92.1× (2.26×) | 1.75e-5 | `[1.00]` |
-| `2D1P_TusBCD` | 11,700 (4,736) | 354 | `(140, 119, 95)` | 3.98 s | 0.362 s | **0.169 s** | 23.6× (2.14×) | 6.61e-6 | `[1.00, 1.00, 1.00]` |
+| `2D1P_TusBCD` | 11,700 (4,736) | 354 | `(140, 119, 95)` | 3.98 s | 0.362 s | **0.169 s** | 23.6× (2.14×) | 6.61e-6 | `[0.00*, 1.00, 1.00]` |
 | `1RHZ_SecYEG` | 7,396 (1,818) | 563 | `(436, 74, 53)` | 4.21 s | 0.262 s | **0.184 s** | 22.9× (1.42×) | 2.41e-6 | `[0.00, 0.00, 0.00]` |
-| `1VFB_AbAg` | 22,854 (1,245) | 352 | `(107, 116, 129)` | 2.91 s | 0.161 s | **0.099 s** | 29.5× (1.63×) | 9.29e-6 | `[1.00, 0.00, 0.00]` |
+| `1VFB_AbAg` | 22,854 (1,245) | 352 | `(107, 116, 129)` | 2.91 s | 0.161 s | **0.099 s** | 29.5× (1.63×) | 9.29e-6 | `[0.00*, 0.00, 0.00]` |
 | `1BXR_A_B` | 1,004 (1,004) | 1,452 | `(1073, 379)` | 8.98 s | 0.466 s | **0.217 s** | 41.3× (2.15×) | 5.88e-7 | `[1.00]` |
+
+*\*On `2D1P_TusBCD` `(0, 1)` and `1VFB_AbAg` `(0, 1)`, ColabFold `pairgreedy` emitted paralogous diagonal self-hits (`0%` top-10
+true contacts); `block_zscore(..., robust_gate=True)` automatically zeros both blocks (legacy `robust_gate=False` gave `1.00`).*
 
 Single-chain `span_dca` benefits from the same plain-JAX pipeline (`0.2.1 → 0.2.2` warm on L40: `1UB4_chA` 139.2 → 98.0 ms,
 1.42×; `1EFP_chA` 455.9 → 210.5 ms, 2.17×; `1BXR_chA` 203.5 → 80.3 ms, 2.53×; all `max|ΔS| ≤ 1.66e-5` vs CPU): single `int8`
@@ -208,6 +258,5 @@ H2D upload across `overlap_counts`, prep, and solve; fused GPU coverage/span/fre
 Tier-2 kernels; GPU `eigh` for `L ≥ 192`; inter-chain tile skipping in `_tile_scores`; adaptive up-to-2048-row Direct Gram chunks;
 and C-vectorized `apc_rect` median polish.
 
-On `1VFB_AbAg` (Light + Heavy + Lysozyme), `block_zscore` passes Light–Heavy (`1.00`) and rejects both falsely paired Ab–Ag blocks
-(`0.00, 0.00`); on `1BXR_A_B` (`L = 1,452 > 1,200`), non-windowed Woodbury preserves inter-chain contacts at `|i − j| > 500` in
-0.22 s warm on the L40. GPU Woodbury vs Direct route parity is `5.03e-6` (`1UB4_MazFE`) and `5.91e-6` (`2D1P_TusBCD`).
+On `1BXR_A_B` (`L = 1,452 > 1,200`), non-windowed Woodbury preserves inter-chain contacts at `|i − j| > 500` in 0.22 s warm on
+the L40. GPU Woodbury vs Direct route parity is `5.03e-6` (`1UB4_MazFE`) and `5.91e-6` (`2D1P_TusBCD`).
